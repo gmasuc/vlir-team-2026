@@ -37,7 +37,7 @@ def normalizar(s):
 # en Windows los procesos del evaluador vuelven a importar este archivo: todo lo que corre va bajo __main__
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
-    ev = Evaluador()
+    ev = Evaluador(bus_kmh=17.8)          # línea base vigente: bus 17.8 km/h (G24), pesos 1.5/1.5 (G27)
     # flujo por arista (mismo cálculo que Evaluador.evaluar, conservando el detalle por arista)
     frec = ev.frecuencias()
     n = ev.procesos * 3

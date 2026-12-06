@@ -11,6 +11,8 @@ saltos o el ajuste a la red dio un rodeo). Se excluyen de las medianas.
 Uso como modulo: velocidades(carpeta, net) -> DataFrame por ruta.
 Uso como script: py simulacion_sumo/velocidades_bus.py  (recalcula velocidad_lineas.csv y resumen_escenario.csv
 de todas las carpetas de simulacion_sumo/buses/)
+       py simulacion_sumo/velocidades_bus.py <carpeta>  (solo esa carpeta; así lo llama 09_buses.py, para que
+       varias corridas en paralelo no reescriban a la vez las mismas carpetas, problema visto el 26-11-2026)
 Autor: Pedro Luzuriaga Orellana - Universidad de Cuenca
 """
 import os
@@ -54,7 +56,8 @@ def velocidades(carpeta, net):
 if __name__ == "__main__":
     import red_buses  # noqa: F401  (solo para comprobar el entorno)
     nets = {}
-    for carpeta in sorted((SIM / "buses").iterdir()):
+    elegidas = [Path(a) for a in sys.argv[1:]] or sorted((SIM / "buses").iterdir())
+    for carpeta in elegidas:
         if not (carpeta / "viajes.xml").exists() or not (carpeta / "resumen_escenario.csv").exists():
             continue
         n = ("cuenca_piloto_v3b_menos_carril.net.xml" if "menoscarril" in carpeta.name else

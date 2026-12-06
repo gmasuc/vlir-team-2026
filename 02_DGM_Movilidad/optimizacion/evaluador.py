@@ -89,9 +89,11 @@ def _destinos(args):
             hecho[k] = 1
             i = ini[k]
             ui = u[i]
-            if ui < key:
-                continue
             fa = frec[k]
+            # empate de una arista sin espera (caminar, bajar, viajar): se mantiene la elegida antes. Cambiarla después
+            # de que entró flujo al nodo dejaba pasajeros sin repartir (verificacion/02_consistencia_grafo.py, 11-11-2026)
+            if ui < key or (ui == key and fa == INF):
+                continue
             fi = f[i]
             if fa == INF:
                 u[i] = key
@@ -100,7 +102,7 @@ def _destinos(args):
             elif fi == INF:
                 continue
             elif fi == 0.0:
-                u[i] = 0.5 / fa + key
+                u[i] = R["peso_espera"] * 0.5 / fa + key   # la fórmula de combinación de abajo conserva el peso
                 f[i] = fa
             else:
                 u[i] = (fi * ui + fa * key) / (fi + fa)
@@ -142,24 +144,69 @@ def _destinos(args):
             t = tipo[k]
             if t == T_VIAJAR:
                 tot[3] += v * real[k]
-            elif t == T_ACCESO:
-                tot[1] += v * costo[k]
+            elif t == T_ACCESO:                    # minutos reales (sin el peso de la caminata)
+                tot[1] += v * real[k]
             elif t == T_CAMINAR:
-                tot[4] += v * costo[k]
+                tot[4] += v * real[k]
         for i in espera_nodos:
             tot[2] += V[i] * 0.5 / f[i]
     return flujo, tot, por_origen
 
 
+FORZAR_SUBIDA = "permitir_a_pie" not in sys.argv     # G36 (02-12-2026): todo viaje sube al menos a un vehículo
+
+
+def _forzar_subida(G):
+    """
+    La demanda son viajes hechos en bus o tranvía (datosmov), así que ninguno puede llegar solo caminando. Se divide cada
+    parada en dos capas: ("S", p) antes de subir y ("SB", p) después de bajar de un vehículo. Se llega a pie a la capa
+    «antes»; solo desde la capa «después» se sale caminando al destino. Se puede volver a subir (transbordo) desde las
+    dos capas y caminar entre paradas dentro de cada capa.
+    """
+    import networkx as nx
+    H = nx.DiGraph()
+    H.add_nodes_from(G.nodes(data=True))
+    for a, b, e in G.edges(data=True):
+        t = e["tipo"]
+        if t == "salida":
+            H.add_edge(("SB", a[1]), b, **e)
+        elif t == "subir":
+            H.add_edge(a, b, **e)
+            H.add_edge(("SB", a[1]), b, **e)
+        elif t == "bajar":
+            H.add_edge(a, ("SB", b[1]), **e)
+        elif t == "caminar":
+            H.add_edge(a, b, **e)
+            H.add_edge(("SB", a[1]), ("SB", b[1]), **e)
+        else:
+            H.add_edge(a, b, **e)
+    return H
+
+
 class Evaluador:
-    def __init__(self, procesos=None, agrupar_destinos=None):
+    def __init__(self, procesos=None, agrupar_destinos=None, peso_caminar=1.5, peso_espera=1.5, bus_kmh=None):
+        """peso_caminar y peso_espera: cuánto pesa un minuto a pie o esperando frente a uno en el bus al elegir el camino.
+        Desde el 02-12-2026 la línea base usa 1.5 y 1.5 (decisión G27, aprobada por Pedro): extremo bajo de la
+        literatura (Wardman et al. 2026; Banco Mundial 1.5; TAG M3.2 1.5-2.0 / 1.5-2.5). Hasta el 01-12-2026 eran 1.0 y
+        1.0 (G19): los resultados anteriores (optimizaciones, finalistas, Morris) se obtuvieron con 1.0.
+        Los minutos que se reportan son siempre los reales, sin peso.
+        bus_kmh: escenario de velocidad del bus (G23, aprobado por Pedro el 30-11-2026). Todas las líneas de bus se
+        multiplican por el mismo factor para que su mediana sea bus_kmh (se conservan sus diferencias); el tranvía no
+        cambia. None = velocidades del Escenario 0 (mediana 22.1 km/h)."""
         lin, par = gp.cargar_oferta()
+        self.factor_bus = 1.0
+        if bus_kmh:
+            bus = lin.modo == "bus"
+            self.factor_bus = bus_kmh / lin.loc[bus].drop_duplicates("linea").kmh.median()
+            lin.loc[bus, "kmh"] = lin.loc[bus, "kmh"] * self.factor_bus
         fac = gp.factores_sumo(par)
         od = gp.cargar_demanda()
         zon, cel = gp.armar_celdas()
         odc = gp.demanda_celdas(od, cel)
         G = gp.construir_grafo(lin, par, fac)
         gp.conectar_celdas(G, par, cel)
+        if FORZAR_SUBIDA:
+            G = _forzar_subida(G)
         self.lin, self.par, self.G, self.odc = lin, par, G, odc
         nodos = list(G.nodes)
         idx = {n: i for i, n in enumerate(nodos)}
@@ -169,7 +216,8 @@ class Evaluador:
             ini.append(idx[a]); fin.append(idx[b]); tipo.append(cod.get(e["tipo"], T_OTRO))
             real.append(float(e.get("min_real", e["w"]))); lin_k.append(e.get("id_ld")); tramo.append(e.get("tramo"))
             espera.append(float(e.get("espera", 0.0)))
-            costo.append(gp.PEN_SUBIDA if e["tipo"] == "subir" else float(e["w"]))
+            peso = peso_caminar if e["tipo"] in ("acceso", "salida", "caminar") else 1.0
+            costo.append(gp.PEN_SUBIDA if e["tipo"] == "subir" else peso * float(e["w"]))
         entran = [[] for _ in nodos]
         for k, j in enumerate(fin):
             entran[j].append(k)
@@ -196,7 +244,8 @@ class Evaluador:
         _sin_ahorro_de_energia()
         # la demanda viaja a los procesos una sola vez (en la red), no en cada evaluación
         self.red = {"ini": ini, "fin": fin, "costo": costo, "tipo": tipo, "real": real, "entran": entran,
-                    "origenes": None, "n_nodos": len(nodos), "lotes": self.lotes}
+                    "origenes": None, "n_nodos": len(nodos), "lotes": self.lotes, "peso_espera": peso_espera}
+        self.pesos = {"caminar": peso_caminar, "espera": peso_espera, "tranvia": gp.F_TRANVIA}
         self.procesos = procesos or max(1, (os.cpu_count() or 2) - 2)
         self.pool = Pool(self.procesos, initializer=_iniciar, initargs=(self.red,)) if self.procesos > 1 else None
         if self.pool is None:

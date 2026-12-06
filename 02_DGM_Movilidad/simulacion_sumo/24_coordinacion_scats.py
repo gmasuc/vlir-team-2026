@@ -42,6 +42,7 @@ import sumolib  # noqa: E402
 SIM = Path(__file__).resolve().parent
 BASE = SIM.parent
 FASES = "fases" in sys.argv
+MIN_FASE = 5.0                      # duración mínima de una fase verde o roja al igualar ciclos (s)
 # redes de los escenarios con carril bus ("v3b", con "2b" para el focalizado) y la red sin avenidas a 2 carriles ("v1"):
 # sus semáforos se rehacen al quitar carriles, así que cada una necesita su propio archivo coordinado
 VAR = "_2b" if "2b" in sys.argv else ""
@@ -146,10 +147,13 @@ sc = sc[sc.tls.str.len() > 0]
 # solo programas de SCATS (las intersecciones conflictivas usan los tiempos de hora pico de la DGM, sin enlace)
 sc = sc[sc.tls.apply(lambda ts: all(fuente.get(t, "").startswith("SCATS") and t in prog for t in ts))]
 sitio = sc.set_index("tcs")
+# Los cruces «Divorced» en SCATS no están casados con su enlace: funcionan con su propio ciclo y sin desfase
+# (corregido el 01-12-2026: antes se forzaban al ciclo del grupo; en el TCS 131, de 70 a 40 s, dejaba una fase de -5 s)
+divorciado = set(sc.tcs[sc.married.fillna("").str.startswith("Divorced")])
 enlace = {}
 for r in sc.itertuples():
     m = re.match(r"\s*(-?\d+)\s*,\s*-?\d+\s*([A-G])\s+(\d+)", str(r.link))
-    if m and m.group(3) in sitio.index:
+    if m and m.group(3) in sitio.index and r.tcs not in divorciado and m.group(3) not in divorciado:
         enlace[r.tcs] = (int(m.group(1)), m.group(3))
 
 
@@ -199,7 +203,14 @@ for miembros in grupos.values():
             dif = comun - sum(d for d, _ in ph)
             if dif:
                 k = max((k for k, (_, st) in enumerate(ph) if "y" not in st), key=lambda k: ph[k][0])
-                ph[k] = (ph[k][0] + dif, ph[k][1])
+                if ph[k][0] + dif >= MIN_FASE:
+                    ph[k] = (ph[k][0] + dif, ph[k][1])
+                else:                       # no cabe en una fase: se reparte entre las verdes, ninguna bajo MIN_FASE
+                    vs = [j for j, (_, st) in enumerate(ph) if es_verde(st)]
+                    holgura = sum(ph[j][0] - MIN_FASE for j in vs)
+                    for j in vs:
+                        ph[j] = (max(MIN_FASE, round(ph[j][0] + dif * (ph[j][0] - MIN_FASE) / holgura)), ph[j][1])
+                    print(f"  aviso: {tid} no admite el ciclo común {comun} s; queda en {sum(d for d, _ in ph):.0f} s")
 
 # ----------------------------------------------------------------------------- desfases
 offset, filas = {}, []

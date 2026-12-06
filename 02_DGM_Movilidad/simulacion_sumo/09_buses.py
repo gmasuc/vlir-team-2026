@@ -15,7 +15,7 @@ Buses y tranvia en la simulacion de la hora pico (red v2 + demanda de autos cali
      (largo / tiempo de recorrido de la capa de lineas);
    - buses por hora en los accesos contados contra los conteos 2023 (columna BUSES).
 
-Uso:  py simulacion_sumo/09_buses.py [escenario] [calibrada|equilibrio] [capa|contrato]
+Uso:  py simulacion_sumo/09_buses.py [escenario] [calibrada|equilibrio] [capa|contrato|<finalista> de optimizacion/frecuencias/finalistas]
 Salida: simulacion_sumo/buses/<demanda>[_contrato]/  (buses.rou.xml, paradas.add.xml, velocidad_lineas.csv, buses_accesos.csv)
 Autor: Pedro Luzuriaga Orellana - Universidad de Cuenca
 """
@@ -103,7 +103,10 @@ COORD = "coord" in sys.argv
 # "fases": además, las fases de SCATS corregidas en los 43 semáforos donde no coincidían (24_coordinacion_scats.py fases);
 # "sin_vueltas": rutas sin las vueltas a la manzana que no están en la traza oficial (quitar_vueltas)
 FASES_SCATS = "fases" in sys.argv
-SUF_ROB = (f"_seed{SEED}" if SEED else "") + (f"_dem{DEM}" if DEM else "") + ("_sin2carriles" if SIN2 else "")
+# "rutas_salida" (prueba micro en el centro, 01-12-2026): guarda la ruta seguida por cada vehículo con la hora de salida
+# de cada calle (--vehroute-output con exit-times), en una carpeta aparte (_rutas), para recortar la demanda al centro.
+RUTAS_SALIDA = "rutas_salida" in sys.argv
+SUF_ROB = (f"_seed{SEED}" if SEED else "") + (f"_dem{DEM}" if DEM else "") + ("_sin2carriles" if SIN2 else "") + ("_rutas" if RUTAS_SALIDA else "")
 SUF_CENTRO = ("_vel" if VEL else "") + ("_coord" if COORD else "") + ("_fases" if FASES_SCATS else "") + ("_sinvueltas" if "sin_vueltas" in sys.argv else "") + ("_jc" if JC else "") + (f"_minor{MINOR}" if MINOR else "") + (f"_tlsflow_p{TLS_P}" if TLS_P else "_tlsflow_solo" if TLSFLOW_SOLO else "_tlsflow" if TLSFLOW else "") + (f"_cap{CAP}" if CAP else "_centro" if CENTRO_RED and CENTRO_PARADAS else "_centro_parqueo" if CENTRO_RED
               else "_centro_paradas" if CENTRO_PARADAS else "")
 OUT = SIM / "buses" / (DEMANDA + ("" if FREC == "capa" else "_" + FREC) + ("_bahia" if BAHIA else "")
@@ -146,6 +149,17 @@ if FREC == "contrato":      # escenario 1: intervalo de paso de los contratos de
         sel = (op.modo == "bus") & (op.sentido == sentido) & op.linename.str.upper().isin(bh)
         op.loc[sel, "bh_lv"] = op.loc[sel, "linename"].str.upper().map(bh)
     print(f"frecuencias del contrato: {(op.bh_lv.round(2) != antes.round(2)).sum()} lineas-sentido cambian; "
+          f"buses/h {antes[op.modo == 'bus'].sum():.0f} -> {op.bh_lv[op.modo == 'bus'].sum():.0f}")
+elif FREC != "capa":       # alternativas de la optimización: intervalo por línea (los dos sentidos), de
+    # optimizacion/frecuencias/finalistas/<FREC>.csv (08_finalistas_sumo.py); «esc0» = hoy con el Escenario 0
+    fin = pd.read_csv(BASE / "optimizacion" / "frecuencias" / "finalistas" / f"{FREC}.csv", dtype={"linea": str})
+    bh = dict(zip(fin.linea.str.strip().str.upper(), 60 / fin.intervalo_min))
+    antes = op.bh_lv.copy()
+    sel = (op.modo == "bus") & op.linename.str.upper().isin(bh)
+    faltan = set(op.loc[op.modo == "bus", "linename"].str.upper()) - set(bh)
+    assert not faltan, f"líneas sin intervalo en {FREC}.csv: {faltan}"
+    op.loc[sel, "bh_lv"] = op.loc[sel, "linename"].str.upper().map(bh)
+    print(f"frecuencias {FREC}: {(op.bh_lv.round(2) != antes.round(2)).sum()} lineas-sentido cambian; "
           f"buses/h {antes[op.modo == 'bus'].sum():.0f} -> {op.bh_lv[op.modo == 'bus'].sum():.0f}")
 op = op[op.bh_lv > 0].copy()
 op["tiempo_min"] = rb.minutos(op.tiempo_rec)
@@ -510,7 +524,9 @@ cmd = [Path(sumo.SUMO_HOME) / "bin" / "sumo", "-n", NET, "-r", f"{OUT / 'buses.r
        "--tripinfo-output", "viajes.xml", "--tripinfo-output.write-unfinished",
        "--summary-output", "resumen.xml", "--duration-log.statistics",
        # "paradas_salida": además, la hora de llegada y salida de cada bus en cada parada (para 15_tiempos_parada_a_parada.py)
-       *(["--stop-output", "paradas_salida.xml"] if "paradas_salida" in sys.argv else [])]
+       *(["--stop-output", "paradas_salida.xml"] if "paradas_salida" in sys.argv else []),
+       *(["--vehroute-output", "rutas.xml", "--vehroute-output.exit-times", "--vehroute-output.last-route",
+          "--vehroute-output.write-unfinished"] if RUTAS_SALIDA else [])]
 if os.name == "nt":                       # que Windows no suspenda la computadora mientras corre
     import ctypes
     ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
@@ -571,5 +587,5 @@ print(acc.sort_values("contados", ascending=False).to_string(index=False))
 # ----------------------------------------------------------------------------- 6. velocidades corregidas
 # routeLength de SUMO (mesoscopico) es ~29 % mayor que el largo real de la ruta: se recalculan las velocidades con
 # el largo de las calles (velocidades_bus.py) y se reescriben velocidad_lineas.csv y resumen_escenario.csv.
-subprocess.run([sys.executable, "-W", "ignore", str(SIM / "velocidades_bus.py")], cwd=SIM,
+subprocess.run([sys.executable, "-W", "ignore", str(SIM / "velocidades_bus.py"), str(OUT)], cwd=SIM,
                env=dict(env, PYTHONPATH=str(BASE)), check=True)

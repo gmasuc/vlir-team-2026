@@ -2,10 +2,11 @@
 Ajuste de capacidad de la red piloto (version 2), tras ver que los accesos semaforizados de las avenidas se saturaban
 con un tercio del trafico contado.
 
-1. Carriles: OpenStreetMap registra con 1 carril por sentido varios tramos de avenida que en Cuenca tienen 2. Se pasan a
-   2 carriles los tramos de "Avenida ..." y de la Sebastian de Benalcazar que tienen 1. Excepcion: la Av. Remigio
-   Crespo Toral se deja con 1 carril util por sentido, porque el otro suele estar ocupado por autos parqueados.
-   (Criterio de conocimiento local; verificar con la DGM.)
+1. Carriles (regla del 03-12-2026, registro S4): solo las avenidas que Pedro confirma con 2 carriles por sentido en la
+   mayor parte de su recorrido pasan de 1 a 2 carriles: Av. 24 de Mayo, Av. 1 de Mayo y Av. de los Migrantes. El resto
+   queda como OpenStreetMap (71 de los 92 km que antes se cambiaban tenian la etiqueta `lanes` explicita).
+   Version anterior (hasta el 02-12-2026): todas las "Avenida ..." y la Sebastian de Benalcazar con 1 carril pasaban a
+   2, salvo la Remigio Crespo (respaldo en red/respaldo_20261203_carriles/).
    Rieles: OSM dibuja varios tramos del tranvia en un solo sentido; se habilitan en ambos sentidos (via propia).
 2. Semaforos: se probo recalcular el verde con el metodo de Webster y se descarto (empeoraba la congestion).
 
@@ -14,6 +15,7 @@ Salida: simulacion_sumo/red/cuenca_piloto_v2.net.xml, red/cambios_carriles_v2.cs
 Autor: Pedro Luzuriaga Orellana - Universidad de Cuenca
 """
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -42,7 +44,7 @@ for e in net.getEdges():
     if e.getFunction() == "internal" or not e.allows("passenger") or e.getLaneNumber() != 1:
         continue
     n = norm(e.getName())
-    if (n.startswith("avenida") or "benalcazar" in n) and "remigio crespo" not in n:
+    if n.startswith("avenida") and re.search(r"\b(24 de mayo|1 de mayo|primero de mayo|de los migrantes)\b", n):
         cambios.append({"arista": e.getID(), "calle": e.getName(), "tipo": e.getType(), "largo_m": round(e.getLength())})
 cambios = pd.DataFrame(cambios)
 cambios.to_csv(RED / "cambios_carriles_v2.csv", index=False, encoding="utf-8-sig")

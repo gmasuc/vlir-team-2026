@@ -16,7 +16,10 @@ tranvía (%), peor empeoramiento de una celda de 500 m (min de costo generalizad
 Resumen por variante: % de alternativas que siguen ahorrando tiempo, que siguen subiendo el tranvía y que cumplen el
 límite por celda; correlación de rangos (Spearman) con la base: si el orden de las alternativas se conserva.
 
-Uso:  py optimizacion/06_robustez_grafo.py [nombre de la corrida]   (por defecto «completa»)
+Uso:  py optimizacion/06_robustez_grafo.py [nombre de la corrida] [lb]   (por defecto «completa»)
+  lb = con la línea base vigente (03-12-2026, G39: bus 17.8 km/h G24, pesos 1.5/1.5 G27, límite UDA, subida obligada,
+       matrices «Temprano», red SUMO S19); salida en robustez_grafo_lb/. Sin «lb» el bus va a la velocidad del
+       Escenario 0 (como en las corridas anteriores, pero con los demás cambios vigentes del grafo).
 Entrada: optimizacion/frecuencias/<nombre>/frente.csv
 Salida: optimizacion/frecuencias/<nombre>/robustez_grafo/ (evaluaciones.csv, resumen.csv, robustez.png)
 Autor: Pedro Luzuriaga Orellana - Universidad de Cuenca
@@ -34,9 +37,11 @@ sys.path.insert(0, str(AQUI))
 gp = importlib.import_module("02_grafo_pasajeros")
 from evaluador import Evaluador  # noqa: E402
 
-NOMBRE = sys.argv[1] if len(sys.argv) > 1 else "completa"
+NOMBRE = next((a for a in sys.argv[1:] if a != "lb"), "completa")
+LB = "lb" in sys.argv
+BUS_KMH = 17.8 if LB else None
 CORRIDA = AQUI / "frecuencias" / NOMBRE
-OUT = CORRIDA / "robustez_grafo"
+OUT = CORRIDA / ("robustez_grafo_lb" if LB else "robustez_grafo")
 MAX_CELDA = 5.0
 BASE = {"F_TRANVIA": 0.6, "PEN_SUBIDA": 5.0, "REGULAR": False, "ACCESO_M": 600}
 VARIANTES = {
@@ -76,7 +81,7 @@ if __name__ == "__main__":
         t0 = time.time()
         for k, v in {**BASE, **cambios}.items():
             setattr(gp, k, v)
-        ev = Evaluador()
+        ev = Evaluador(bus_kmh=BUS_KMH)
         id_ld = ev.lin[ev.lin.modo == "bus"].groupby("linea").id_ld.agg(list)
         hoy = ev.evaluar()
         th = hoy["totales"]

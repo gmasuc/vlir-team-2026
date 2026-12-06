@@ -56,7 +56,18 @@ F_TRANVIA = next((float(a[7:]) for a in sys.argv if a.startswith("tranvia")), 0.
 # irregularidad de los buses (por defecto, la de SUMO): espera = intervalo × (1 + CV²) / 2 (Welding, 1957; Osuna y
 # Newell, 1972), donde CV = desviación / promedio de los intervalos entre llegadas a una parada. "regular" = CV 0
 REGULAR = "regular" in sys.argv
+# supuesto B2 de la velocidad del bus (aprobado por Pedro el 19-11-2026, registro G21): en cada tramo, el bus no va más
+# rápido que el tráfico de esa calle (velocidad del tráfico en SUMO llevada al nivel de Google Maps). Se usa junto al
+# supuesto actual, no lo reemplaza. Tramos: grafo_pasajeros/velocidad_trafico_tramos.csv (verificacion/13_supuesto_b2.py)
+BUS_TRAFICO = "bus_trafico" in sys.argv
+LIMITE_UDA = "sin_limite_uda" not in sys.argv   # G32: bus ≤ 0.95 × taxi medido (UDA 2020) en 20 avenidas
+LIMITE_UDA_CSV = Path(__file__).resolve().parent / "grafo_pasajeros" / "limite_bus_uda.csv"
+_LIMITE_UDA = {}
+B2_MEZCLA = 1.0          # fracción del límite B2 que se aplica (1 = completo; Morris v2, G29, lo varía entre 0 y 1)
+TRAFICO_CSV = Path(__file__).resolve().parent / "grafo_pasajeros" / "velocidad_trafico_tramos.csv"
+_TRAFICO = {}
 OUT = Path(__file__).resolve().parent / "grafo_pasajeros" / (
+    "supuesto_b2" if BUS_TRAFICO else
     "" if F_TRANVIA == 0.6 and not REGULAR else f"sensibilidad_tranvia{F_TRANVIA}{'_regular' if REGULAR else ''}")
 OUT.mkdir(parents=True, exist_ok=True)
 ACCESO_BUFFER = 300         # (conectar_zonas) paradas de la zona: dentro del polígono o a menos de 300 m
@@ -86,6 +97,9 @@ def cargar_oferta():
     sin = ~lin.en_esc0
     lin.loc[sin, "kmh"] = lin.largo_km / (lin.tiempo_capa_min / 60)
     lin.loc[sin, "intervalo_min"] = 60 / lin.buses_h
+    par = completar_huecos(lin, par)
+    if APROXIMAR:
+        par = ubicar_puntos_del_recorrido(lin, par)
     # paradas en orden, sin repetir la misma parada seguida ni paradas a menos de 30 m de la anterior
     filas = []
     for k, g in par.sort_values(["id_ld", "pos_m"]).groupby("id_ld"):
@@ -98,6 +112,162 @@ def cargar_oferta():
     par = pd.DataFrame(filas).drop(columns="Index")
     par["k"] = par.groupby("id_ld").cumcount()
     return lin, par
+
+
+HUECO_M, HUECO_EXTREMO_M, CERCA_M = 1500, 300, 40
+
+
+def completar_huecos(lin, par):
+    """
+    Completa los tramos sin paradas con las paradas que la capa de la DGM (datos/GIS_Transporte/paradas.shp) asigna a
+    esa línea (columna l<línea> = 1) y están a menos de 40 m del recorrido. Tramo sin paradas: antes de la primera o
+    después de la última parada (≥ 300 m) o entre dos paradas seguidas a más de 1.5 km.
+    Por qué (registro de decisiones, G15; verificacion/03 y 04, 11-11-2026): las paradas por línea salen de emparejar
+    por nombre el recorrido municipal con la capa, y en 68 recorridos quedaban tramos donde no se podía subir aunque la
+    capa de la DGM tiene paradas de esa línea (239). Los extremos sin ninguna parada en la capa no se tocan aquí.
+    """
+    from shapely.ops import linemerge
+    capa = gpd.read_file(D / "GIS_Transporte" / "paradas.shp").to_crs(32717)
+    capa = capa[capa.geometry.notna() & ~capa.geometry.is_empty].copy()
+    capa["geometry"] = capa.geometry.centroid
+    capa["parada"] = capa.id2.astype(str)
+    nuevas = []
+    for r in lin.itertuples():
+        col = f"l{str(r.linea).lower()}"
+        g = par[par.id_ld == r.id_ld]
+        if col not in capa.columns or g.empty:
+            continue
+        geo = wkt.loads(r.wkt)
+        geo = linemerge(geo) if geo.geom_type != "LineString" else geo
+        if geo.geom_type != "LineString":
+            continue
+        pos = np.sort(g.pos_m.to_numpy())
+        huecos = [(0.0, pos[0])] + [(a, b) for a, b in zip(pos, pos[1:]) if b - a > HUECO_M] + [(pos[-1], geo.length)]
+        huecos = [(a, b) for a, b in huecos if b - a >= HUECO_EXTREMO_M]
+        cand = capa[(capa[col] == 1) & capa.within(geo.buffer(CERCA_M)) & ~capa.parada.isin(g.parada)]
+        for c in cand.itertuples():
+            p = geo.project(c.geometry)
+            if any(a < p < b for a, b in huecos):
+                nuevas.append({"id_ld": r.id_ld, "parada": c.parada, "nombre": c.nombres, "x": round(c.geometry.x, 1),
+                               "y": round(c.geometry.y, 1), "pos_m": round(p, 1)})
+    if not nuevas:
+        return par
+    n = pd.DataFrame(nuevas)
+    print(f"completar_huecos: {len(n)} paradas de la capa de la DGM agregadas en {n.id_ld.nunique()} recorridos")
+    return pd.concat([par, n], ignore_index=True)
+
+
+# (registro de decisiones G17 y G18, aprobadas por Pedro el 11-11-2026) "sin_aproximadas" = sin ellas, para la sensibilidad
+APROXIMAR = "sin_aproximadas" not in sys.argv
+NOMBRE_100M = {"4", "11B"}          # líneas donde se acepta una parada de la capa con el mismo nombre hasta a 100 m
+ESPACIO_MIN_M = 200                 # (G17) no se reparten puntos que quedarían a menos de 200 m entre sí
+
+
+def _norm(s):
+    import unicodedata
+    s = unicodedata.normalize("NFKD", str(s).upper()).encode("ascii", "ignore").decode()
+    return " ".join(s.replace("-", " ").replace(".", " ").split())
+
+
+def ubicar_puntos_del_recorrido(lin, par):
+    """
+    Ubica los puntos del recorrido municipal (Cuenca en Datos, abril de 2026) que quedaron sin ubicar dentro de los
+    tramos sin paradas. Por qué: en los extremos rurales (líneas 21, 28, 29, 31, 33...) la capa de la DGM no tiene
+    paradas, pero el recorrido oficial nombra, en orden, los puntos donde para el bus (verificación 11-11-2026).
+      1. (G18) Líneas 4 y 11B: un punto sin ubicar toma la parada de la capa con el mismo nombre a menos de 100 m del
+         recorrido (antes, 40 m).
+      2. (G17) Los demás puntos sin ubicar se reparten en partes iguales entre sus vecinos ubicados, respetando el
+         orden de la lista; al principio y al final del recorrido, desde su extremo. Solo se agregan los que caen en
+         un tramo sin paradas. Son paradas con ubicación aproximada (identificador "v...", un nombre por línea).
+    """
+    from shapely.ops import linemerge
+    rec = pd.read_csv(D / "gadcuenca_recorridotransporte_2026abril.csv", sep=None, engine="python", encoding="latin-1")
+    rec["sentido"] = np.where(rec.SENTIDO.str.upper().str.startswith("IDA"), "Ida", "Retorno")
+    capa = gpd.read_file(D / "GIS_Transporte" / "paradas.shp").to_crs(32717)
+    capa = capa[capa.geometry.notna() & ~capa.geometry.is_empty].copy()
+    capa["geometry"] = capa.geometry.centroid
+    capa["n"] = capa.nombres.map(_norm)
+    nuevas, n100 = [], 0
+    for r in lin.itertuples():
+        g = par[par.id_ld == r.id_ld]
+        lista = rec[(rec.LINEA.astype(str) == str(r.linea)) & (rec.sentido == r.sentido)].PUNTO_RECORRIDO.dropna().map(_norm).tolist()
+        lista = [x for x in lista if x and x != "NAN"]
+        if g.empty or not lista:
+            continue
+        geo = wkt.loads(r.wkt)
+        geo = linemerge(geo) if geo.geom_type != "LineString" else geo
+        if geo.geom_type != "LineString":
+            continue
+        nombres = g.assign(n=g.nombre.map(_norm))
+        # la lista municipal y el trazado de la capa de líneas no siempre van en el mismo sentido (p. ej. 31 Ida):
+        # si los puntos ubicados avanzan hacia atrás en el trazado, se invierte la lista
+        idx_pos = [(k, nombres[nombres.n.apply(lambda y: nom == y or nom in y)].pos_m.median())
+                   for k, nom in enumerate(lista)]
+        idx_pos = [(k, p) for k, p in idx_pos if pd.notna(p)]
+        if len(idx_pos) >= 3 and pd.Series([p for _, p in idx_pos]).corr(pd.Series([k for k, _ in idx_pos]), method="spearman") < 0:
+            lista = lista[::-1]
+        # posición de cada punto de la lista (None = sin ubicar), sin retroceder en el recorrido
+        pos, ult = [], -1.0
+        for nom in lista:
+            m = nombres[nombres.n.apply(lambda y: nom == y or nom in y) & (nombres.pos_m > ult)]
+            if m.empty and str(r.linea) in NOMBRE_100M:
+                c = capa[(capa.n == nom) & capa.within(geo.buffer(100))]
+                c = c[[geo.project(p) > ult for p in c.geometry]]
+                if not c.empty:
+                    p = c.iloc[0]
+                    pp = geo.project(p.geometry)
+                    nuevas.append({"id_ld": r.id_ld, "parada": str(p.id2), "nombre": p.nombres,
+                                   "x": round(p.geometry.x, 1), "y": round(p.geometry.y, 1), "pos_m": round(pp, 1)})
+                    n100 += 1
+                    pos.append(pp); ult = pp
+                    continue
+            if m.empty:
+                pos.append(None)
+            else:
+                pos.append(float(m.pos_m.min())); ult = pos[-1]
+        # tramos sin paradas con las paradas actuales (y las de 100 m)
+        todas = np.sort(np.r_[g.pos_m.to_numpy(), [x["pos_m"] for x in nuevas if x["id_ld"] == r.id_ld]])
+        huecos = [(0.0, todas[0])] + [(a, b) for a, b in zip(todas, todas[1:]) if b - a > HUECO_M] + [(todas[-1], geo.length)]
+        huecos = [(a, b) for a, b in huecos if b - a >= HUECO_EXTREMO_M]
+        i = 0
+        while i < len(pos):
+            if pos[i] is not None:
+                i += 1
+                continue
+            j = i
+            while j < len(pos) and pos[j] is None:
+                j += 1
+            a = pos[i - 1] if i > 0 else None
+            b = pos[j] if j < len(pos) else None
+            n = j - i
+            if a is None and b is None:
+                break
+            if a is None:                                     # antes del primer punto ubicado: desde el inicio
+                ps = [b * k / n for k in range(n)]
+            elif b is None:                                   # después del último: hasta el final
+                ps = [a + (geo.length - a) * k / n for k in range(1, n + 1)]
+            else:
+                ps = [a + (b - a) * k / (n + 1) for k in range(1, n + 1)]
+            # si quedarían a menos de ESPACIO_MIN_M entre sí, los puntos no caben ahí (son de otra parte del
+            # recorrido o la lista y el trazado no coinciden): no se reparten
+            espacio = (ps[1] - ps[0]) if len(ps) > 1 else (ps[0] - (a or 0.0)) if a is not None or b is not None else 0
+            if len(ps) > 1 and espacio < ESPACIO_MIN_M:
+                i = j
+                continue
+            for k, p in enumerate(ps):
+                if any(h0 < p < h1 for h0, h1 in huecos):
+                    pt = geo.interpolate(p)
+                    nuevas.append({"id_ld": r.id_ld, "parada": f"v{r.id_ld.replace('|', '_')}_{i + k}",
+                                   "nombre": f"{lista[i + k]} (ubicación aproximada)", "x": round(pt.x, 1),
+                                   "y": round(pt.y, 1), "pos_m": round(p, 1)})
+            i = j
+    if not nuevas:
+        return par
+    n = pd.DataFrame(nuevas)
+    aprox = n.parada.str.startswith("v")
+    print(f"ubicar_puntos_del_recorrido: {n100} paradas por nombre a < 100 m (líneas 4 y 11B); "
+          f"{int(aprox.sum())} puntos con ubicación aproximada en {n[aprox].id_ld.nunique()} recorridos")
+    return pd.concat([par, n], ignore_index=True)
 
 
 def velocidades_sumo(par):
@@ -139,28 +309,74 @@ def factores_sumo(par):
     v = velocidades_sumo(par)
     if v.empty:
         return {}
-    pos = par.set_index(["id_ld", "parada"]).pos_m
-    dist = pd.Series([pos[(k, b)] - pos[(k, a)] for k, a, b in v.index], index=v.index)
-    f = v.clip(v.groupby(level=0).transform("median") * 0.4, v.groupby(level=0).transform("median") * 2.0)
-    # normalizado por distancia (km totales / horas totales): el tiempo de la línea completa sigue siendo el observado
-    media = (dist.groupby(level=0).transform("sum") / (dist / f).groupby(level=0).transform("sum"))
-    return (f / media).to_dict()
+    mediana = v.groupby(level=0).median()
+    f = v.clip(v.groupby(level=0).transform("median") * 0.4, v.groupby(level=0).transform("median") * 2.0).to_dict()
+    # normalizado sobre los tramos del grafo (paradas seguidas): el tiempo de la línea completa sigue siendo el
+    # observado. Un tramo del grafo sin medida en SUMO toma la velocidad mediana de su línea en SUMO.
+    # Corrección 11-11-2026 (registro de decisiones, G16): antes se normalizaba sobre los tramos de SUMO, que no siempre
+    # coinciden con los del grafo, y 20 recorridos quedaban entre -11 % y +13 % de su velocidad observada.
+    out = {}
+    for k, g in par.sort_values(["id_ld", "k"]).groupby("id_ld"):
+        if k not in mediana.index:
+            continue
+        p, m = list(g.parada), list(g.pos_m)
+        tramos = [((k, a, b), mb - ma, f.get((k, a, b), mediana[k])) for a, b, ma, mb in zip(p, p[1:], m, m[1:])]
+        media = sum(d for _, d, _ in tramos) / sum(d / s for _, d, s in tramos)
+        out.update({clave: s / media for clave, _, s in tramos})
+    return out
 
 
 # ----------------------------------------------------------------------------- 2. demanda
+OD_TODOS = "od_todos" in sys.argv        # antes del 02-12-2026: una sola matriz (todos los modos) para bus y tranvía
+# G38 (03-12-2026): matrices de la franja «Temprano» = 7:00-8:00 (misma hora que el modelo); día y motivo = Todos.
+# Las del día completo (G36) quedan con la opción `od_dia`.
+OD_MODO = ({"Bus": "matrizOD_bus_dia_2025.xlsx", "Tranvía": "matrizOD_tranvia_dia_2025.xlsx"} if "od_dia" in sys.argv else
+           {"Bus": "matrizOD_temprano_bus.xlsx", "Tranvía": "matrizOD_temprano_tranvia.xlsx"})
+
+
 def cargar_demanda():
+    """
+    Viajes en bus y tranvía de 7:00 a 8:00 por zona de origen (datosmov 2025: viajes por hora y modo × reparto por zona)
+    × proporción de destinos. Desde el 02-12-2026 (registro G36) cada modo usa su propia matriz de datosmov (filtro
+    «Modo de transporte» = Bus o Tranvía); desde el 03-12-2026 (G38), la de la franja «Temprano» (7:00-8:00), con día y
+    motivo = Todos. Una zona sin fila en la matriz del tranvía usa la del bus. Opciones: `od_dia` (matrices del día
+    completo) y `od_todos` (matriz de todos los modos para los dos, como antes del 02-12).
+    """
     od = pd.read_excel(D / "matriz_OD_65zonas.xlsx", index_col=0)
     vt = pd.read_excel(BASE / "datos_originales" / "viajes_transporte.xlsx", index_col=0) / 100
-    gen = pd.Series(0.0, index=od.index)
+    gen = {m: pd.Series(0.0, index=od.index) for m in ("Bus", "Tranvía")}
     for f in ["viajes_laborales.xlsx", "viajes_no_laborales.xlsx"]:
         d = pd.read_excel(BASE / "datos_originales" / f, index_col=0)
         h = d[d["Franja Horaria"] == HORA].set_index("Modo")["Viajes"]
-        for m in ["Bus", "Tranvía"]:
-            gen += h[m] * vt.loc[m].reindex(od.index).fillna(0)
-    return od.mul(gen, axis=0)
+        for m in gen:
+            gen[m] += h[m] * vt.loc[m].reindex(od.index).fillna(0)
+    if OD_TODOS:
+        return od.mul(gen["Bus"] + gen["Tranvía"], axis=0)
+    pm = {m: pd.read_excel(D / f, index_col=0).reindex(index=od.index, columns=od.columns).fillna(0.0).astype(float)
+          for m, f in OD_MODO.items()}
+    vacia = pm["Tranvía"].sum(axis=1) == 0
+    pm["Tranvía"].loc[vacia] = pm["Bus"].loc[vacia].values
+    return pm["Bus"].mul(gen["Bus"], axis=0) + pm["Tranvía"].mul(gen["Tranvía"], axis=0)
 
 
 # ----------------------------------------------------------------------------- 3. grafo
+def limite_uda():
+    """{(id_ld, parada, siguiente): km/h máximo del bus} = 0.95 × velocidad de taxis en hora pico medida por la UDA
+    (Coello y Durán 2020) en la avenida del tramo (registro G32; archivo de verificacion/18_bus_relativo_taxi.py)."""
+    if not _LIMITE_UDA and LIMITE_UDA_CSV.exists():
+        t = pd.read_csv(LIMITE_UDA_CSV, dtype={"a": str, "b": str})
+        _LIMITE_UDA.update({(r.id_ld, r.a, r.b): r.kmh_max for r in t.itertuples()})
+    return _LIMITE_UDA
+
+
+def velocidad_trafico():
+    """{(id_ld, parada, siguiente): km/h del tráfico al nivel de Google} para el supuesto B2 (se lee una vez)."""
+    if not _TRAFICO and TRAFICO_CSV.exists():
+        t = pd.read_csv(TRAFICO_CSV, dtype={"a": str, "b": str})
+        _TRAFICO.update({(r.id_ld, r.a, r.b): r.kmh_trafico_google for r in t.itertuples()})
+    return _TRAFICO
+
+
 def construir_grafo(lin, par, factores, intervalos=None):
     """intervalos: {id_ld: minutos} para probar otra oferta (si falta, el de la situación actual)."""
     G = nx.DiGraph()
@@ -178,6 +394,14 @@ def construir_grafo(lin, par, factores, intervalos=None):
                 G.add_edge(("S", r.parada), nodo, w=e + PEN_SUBIDA, tipo="subir", id_ld=k, espera=e)
                 s = filas[i + 1]
                 vel = v * factores.get((k, r.parada, s.parada), 1.0)
+                if LIMITE_UDA and L.modo != "tranvia":            # G32: no más rápido que 0.95 × autos medidos
+                    c = limite_uda().get((k, r.parada, s.parada))
+                    if c:
+                        vel = min(vel, c * 1000 / 60)
+                if BUS_TRAFICO and L.modo != "tranvia":           # supuesto B2: no más rápido que el tráfico
+                    t = velocidad_trafico().get((k, r.parada, s.parada))
+                    if t:
+                        vel = vel - B2_MEZCLA * (vel - min(vel, t * 1000 / 60))
                 G.add_edge(nodo, ("R", k, s.k), w=(s.pos_m - r.pos_m) / vel * (F_TRANVIA if L.modo == "tranvia" else 1.0), min_real=(s.pos_m - r.pos_m) / vel, tipo="viajar", id_ld=k, tramo=r.k)
             if i > 0:
                 G.add_edge(nodo, ("S", r.parada), w=0.0, tipo="bajar", id_ld=k)
@@ -328,9 +552,10 @@ def asignar_estrategias(G, od):
                 continue
             hecho[k] = True
             i = ini[k]
-            if u[i] < key:
-                continue
             fa = frec[k]
+            # empate de una arista sin espera: se mantiene la elegida antes (ver evaluador.py, corrección 11-11-2026)
+            if u[i] < key or (u[i] == key and np.isinf(fa)):
+                continue
             if np.isinf(fa):
                 u[i], f[i] = key, np.inf
                 sel_inf[i] = k
@@ -442,7 +667,8 @@ if __name__ == "__main__":
     ct.to_csv(OUT / "cargas_tramos.csv", index=False, encoding="utf-8-sig")
     lin["subidas_h"] = lin.id_ld.map(subidas).fillna(0).round()
     lin["carga_max_h"] = lin.id_ld.map(ct.groupby("id_ld").pasajeros_h.max()).round()
-    lin["capacidad_h"] = (60 / lin.intervalo_min * 80).round()          # bus de ~80 pasajeros
+    # pasajeros por vehículo: tranvía 285 (52 sentados + 233 de pie, Escenario 0 de la DGM); bus ~80 (aproximado)
+    lin["capacidad_h"] = (60 / lin.intervalo_min * np.where(lin.modo == "tranvia", 285, 80)).round()
     lin["min_recorrido"] = lin.id_ld.map(ct.groupby("id_ld").pos_m.agg(lambda s: s.max() - s.min())) / 1000 / lin.kmh * 60
     lin.drop(columns="wkt").to_csv(OUT / "lineas.csv", index=False, encoding="utf-8-sig")
     pd.DataFrame([ind]).to_csv(OUT / "resumen.csv", index=False, encoding="utf-8-sig")
