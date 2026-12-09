@@ -40,7 +40,10 @@ import evaluador as evm  # noqa: E402
 gp = evm.gp
 OUT = BASE / "verificacion" / "resultados"
 V1 = "v1" in sys.argv
-PRE = "14_morris" if V1 else ("14_morris_v2" if "v2" in sys.argv else "14_morris_v3")
+# v4 (07-12-2026): mismos factores que v3 sobre la línea base v1.1 (elección logit G54); con la opción todo_o_nada
+# se usan los archivos de v3 (línea base v1.0)
+PRE = "14_morris" if V1 else ("14_morris_v2" if "v2" in sys.argv else
+                              ("14_morris_v3" if evm.THETA_LOGIT is None else "14_morris_v4"))
 MUESTRAS = OUT / f"{PRE}_muestras.csv"
 RESULTADOS = OUT / f"{PRE}_resultados.csv"
 P = 4                                    # niveles de la grilla
@@ -204,7 +207,7 @@ if __name__ == "__main__":
     # Windows manda el proceso (en segundo plano) a los núcleos de eficiencia si no se desactiva el ahorro de energía
     evm._sin_ahorro_de_energia()
     R = next((int(a) for a in sys.argv[1:] if a.isdigit()), 10)
-    PARALELO = 4                          # trayectorias a la vez (cada una ~1 GB de memoria; hay ~5 GB libres)
+    PARALELO = 5                          # trayectorias a la vez (cada una 0.5-1 GB de memoria; hay ~6 GB libres)
     hechas = leer_muestras()
     listos = set(zip(hechas.trayectoria, hechas.paso)) if len(hechas) else set()
     rng = np.random.default_rng(SEMILLA)

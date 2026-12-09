@@ -33,8 +33,9 @@ spec = importlib.util.spec_from_file_location("morris", AQUI / "14_morris_grafo.
 mo = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mo)
 gp, evm = mo.gp, mo.evm
-OUT = mo.OUT / "22_prueba_direccion.csv"
-RESUMEN = mo.OUT / "22_prueba_direccion_resumen.csv"
+SUF = "" if evm.THETA_LOGIT is None else "_v11"        # v1.1 = elección logit (G54); todo_o_nada = v1.0
+OUT = mo.OUT / f"22_prueba_direccion{SUF}.csv"
+RESUMEN = mo.OUT / f"22_prueba_direccion{SUF}_resumen.csv"
 
 BASE = {n: f[1] for n, f in mo.FACTORES.items()}
 PARALELAS = ["21", "100", "13B"]
@@ -179,7 +180,7 @@ if __name__ == "__main__":
     tareas = [(n, c, b1, hechos) for n, c in variantes().items()
               if not all((n, k) in hechos for k in ("base", "T1", "T2", "P1", "P2", "B1", "A1"))]
     print(len(tareas), "variantes por correr", flush=True)
-    with Pool(4) as pool:
+    with Pool(5) as pool:
         for n in pool.imap_unordered(correr, tareas):
             print("variante terminada:", n, flush=True)
     resumir()

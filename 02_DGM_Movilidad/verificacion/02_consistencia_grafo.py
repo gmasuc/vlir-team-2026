@@ -32,7 +32,7 @@ OUT = AQUI / "resultados"
 def revisar():
     ev_mod = importlib.import_module("evaluador")
     gp = ev_mod.gp
-    ev = ev_mod.Evaluador()
+    ev = ev_mod.Evaluador(theta=None)                 # controles de la red de una capa (todo o nada)
     frec = ev.frecuencias()
     n = ev.procesos * 3
     lotes = [(list(range(i, len(ev.lotes), n)), frec) for i in range(n)]

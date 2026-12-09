@@ -22,7 +22,11 @@ BASE = AQUI.parent
 SIM = BASE / "simulacion_sumo"
 OUT = AQUI / "resultados"
 CORRIDA = "calibrada_bahia_reruteo_scats_vel_coord_fases_sinvueltas_jc"     # modelo calibrado adoptado (30-10-2026)
-PATRON_MIN = 0.7      # regla de veredicto (sección 7): «apto con limitaciones» si el orden se conserva (Spearman >= 0.7)
+# corrida=<carpeta> valida otra corrida de SUMO (p. ej. la prueba S20, sufijo _pd); sus salidas van a una subcarpeta
+_C = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("corrida=")), None)
+if _C:
+    CORRIDA, OUT = _C, OUT / f"corrida_{_C}"
+PATRON_MIN = 0.7     # regla de veredicto (sección 7): «apto con limitaciones» si el orden se conserva (Spearman >= 0.7)
 
 
 def geh(sim, obs):

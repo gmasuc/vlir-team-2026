@@ -106,7 +106,10 @@ FASES_SCATS = "fases" in sys.argv
 # "rutas_salida" (prueba micro en el centro, 01-12-2026): guarda la ruta seguida por cada vehículo con la hora de salida
 # de cada calle (--vehroute-output con exit-times), en una carpeta aparte (_rutas), para recortar la demanda al centro.
 RUTAS_SALIDA = "rutas_salida" in sys.argv
-SUF_ROB = (f"_seed{SEED}" if SEED else "") + (f"_dem{DEM}" if DEM else "") + ("_sin2carriles" if SIN2 else "") + ("_rutas" if RUTAS_SALIDA else "")
+# "parada_demanda" (prueba S20, 07-12-2026): tiempo de detención del bus según los pasajeros de cada parada y línea
+# (optimizacion/18_tiempo_parada.py, modelo de Pozo y Valencia 2026) en lugar de 10 s fijos; carpeta con sufijo _pd.
+PARADA_DEM = "parada_demanda" in sys.argv
+SUF_ROB = ("_pd" if PARADA_DEM else "") + (f"_seed{SEED}" if SEED else "") + (f"_dem{DEM}" if DEM else "") + ("_sin2carriles" if SIN2 else "") + ("_rutas" if RUTAS_SALIDA else "")
 SUF_CENTRO = ("_vel" if VEL else "") + ("_coord" if COORD else "") + ("_fases" if FASES_SCATS else "") + ("_sinvueltas" if "sin_vueltas" in sys.argv else "") + ("_jc" if JC else "") + (f"_minor{MINOR}" if MINOR else "") + (f"_tlsflow_p{TLS_P}" if TLS_P else "_tlsflow_solo" if TLSFLOW_SOLO else "_tlsflow" if TLSFLOW else "") + (f"_cap{CAP}" if CAP else "_centro" if CENTRO_RED and CENTRO_PARADAS else "_centro_parqueo" if CENTRO_RED
               else "_centro_paradas" if CENTRO_PARADAS else "")
 OUT = SIM / "buses" / (DEMANDA + ("" if FREC == "capa" else "_" + FREC) + ("_bahia" if BAHIA else "")
@@ -133,7 +136,12 @@ B, E = 7 * 3600, 8 * 3600                   # hora de comparacion
 # Tiempo de parada promedio. En el bus es 10 s porque se marcan todas las paradas de la capa y en la realidad el bus
 # no se detiene en todas (con 20 s en cada una, sin trafico, iba a 12 km/h contra 18.5 programados).
 PARADA_S = {"bus": 10, "tranvia": 30}
-env = dict(os.environ, SUMO_HOME=sumo.SUMO_HOME)
+DUR_DEM = {}
+if PARADA_DEM:
+    _t = pd.read_csv(SIM / "red" / "tiempo_parada_demanda.csv", dtype={"parada": str})
+    DUR_DEM = {(r.id_ld, r.parada): r.segundos for r in _t.itertuples()}
+PID = {}                                     # busStop de SUMO -> id de la parada (el mismo del grafo de pasajeros)
+env =dict(os.environ, SUMO_HOME=sumo.SUMO_HOME)
 net = sumolib.net.readNet(str(NET))
 xmin, ymin, xmax, ymax = net.getBoundary()
 
@@ -429,6 +437,7 @@ for r in op.itertuples():
             continue
         sid = f"pa{p.id2}_{lane.getID()}"
         paradas[sid] = (lane.getID(), ini, fin, getattr(p, "nombres", None) or getattr(p, "nombre", ""))
+        PID[sid] = str(p.id2)
         lista.append((i, ini, sid))
     lista = sorted(set(lista))
     vistos, orden = set(), []
@@ -471,7 +480,10 @@ with open(OUT / "buses.rou.xml", "w", encoding="utf-8") as f:
             # en el centro realista el bus para en el carril (sin bahía)
             fuera = (' parking="true"' if BAHIA and r.modo == "bus"
                      and paradas[sid][0].rsplit("_", 1)[0] not in EN_CENTRO else "")
-            f.write(f'    <stop busStop="{sid}" duration="{PARADA_S[r.modo]}"{fuera}/>\n')
+            # sin pasajeros en el grafo (o parada que no está en el grafo) = 0 s: el bus pasa de largo (S20)
+            dur = (round(DUR_DEM.get((r.id_ld, PID.get(sid)), 0.0), 1) if PARADA_DEM and r.modo == "bus"
+                   else PARADA_S[r.modo])
+            f.write(f'    <stop busStop="{sid}" duration="{dur}"{fuera}/>\n')
         f.write("  </route>\n")
         f.write(f'  <flow id="{rid}" type="{tipo}" route="{rid}" begin="{B_BUS}" end="{E_BUS}" '
                 f'period="{3600 / r.bh_lv:.0f}" departLane="best"/>\n')

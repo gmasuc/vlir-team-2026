@@ -42,6 +42,12 @@ from shapely.geometry import LineString
 BASE = Path(__file__).resolve().parents[1]
 D = BASE / "datos"
 RUN = BASE / "simulacion_sumo" / "buses" / "calibrada_bahia_reruteo_scats_vel_coord_fases_sinvueltas_jc"
+# run=<carpeta> toma el reparto de velocidad y la irregularidad de otra corrida de SUMO (prueba S20); la irregularidad
+# se lee entonces de <carpeta>/regularidad_sumo.csv (generarla antes con 17_regularidad_sumo.py)
+_RUN = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("run=")), None)
+if _RUN:
+    RUN = BASE / "simulacion_sumo" / "buses" / _RUN
+REG_CSV = RUN / "regularidad_sumo.csv" if _RUN else Path(__file__).resolve().parent / "grafo_pasajeros" / "regularidad_sumo.csv"
 
 HORA = 7
 CAMINAR_M_MIN = 75          # 4.5 km/h
@@ -90,7 +96,7 @@ def cargar_oferta():
     lin["fuente"] = np.where(lin.en_esc0, "Escenario 0", "capa de líneas")
     # CV de los intervalos de cada línea en SUMO (mediana de sus paradas, 7:00-8:30; regularidad_sumo.csv); con menos
     # de 5 paradas medidas, la mediana de los buses
-    reg = pd.read_csv(Path(__file__).resolve().parent / "grafo_pasajeros" / "regularidad_sumo.csv", index_col=0)
+    reg = pd.read_csv(REG_CSV, index_col=0)
     ruta = "L" + lin.id_ld.str.replace("|", "_").str.replace(" ", "_")
     cv = ruta.map(reg.cv_mediana.where(reg.paradas >= 5))
     lin["cv_intervalo"] = 0.0 if REGULAR else cv.fillna(reg.cv_mediana[~reg.index.str.contains("TRANVIA") & (reg.paradas >= 5)].median())

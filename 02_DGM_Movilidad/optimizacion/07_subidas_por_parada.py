@@ -23,7 +23,7 @@ import pyproj
 
 AQUI = Path(__file__).resolve().parent
 sys.path.insert(0, str(AQUI))
-from evaluador import Evaluador, _destinos  # noqa: E402
+from evaluador import Evaluador  # noqa: E402
 
 BASE = AQUI.parent
 OUT = AQUI / "subidas_por_parada"
@@ -37,26 +37,20 @@ def normalizar(s):
 # en Windows los procesos del evaluador vuelven a importar este archivo: todo lo que corre va bajo __main__
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
-    ev = Evaluador(bus_kmh=17.8)          # línea base vigente: bus 17.8 km/h (G24), pesos 1.5/1.5 (G27)
+    ev = Evaluador(bus_kmh=17.8)          # línea base vigente (v1.1: G39 + elección logit G54)
     # flujo por arista (mismo cálculo que Evaluador.evaluar, conservando el detalle por arista)
-    frec = ev.frecuencias()
-    n = ev.procesos * 3
-    lotes = [(list(range(i, len(ev.lotes), n)), frec) for i in range(n)]
-    res = ev.pool.map(_destinos, lotes) if ev.pool else [_destinos(x) for x in lotes]
-    flujo = np.sum([r[0] for r in res], axis=0)
-    tot = np.sum([r[1] for r in res], axis=0)
+    aristas, tot = ev.aristas_con_flujo()
     ev.cerrar()
 
-    # aristas en el mismo orden con que el evaluador armó sus vectores
     sub, baj, lin_parada = {}, {}, {}
-    for k, (a, b, e) in enumerate(ev.G.edges(data=True)):
-        v = float(flujo[k])
+    for a, b, e, v in aristas:
         if e["tipo"] == "subir":
             p = a[1]
             sub[p] = sub.get(p, 0.0) + v
             linea = e["id_ld"].split("|")[0]
             lin_parada.setdefault(p, set()).add(linea)
-        elif b[0] == "S" and a[0] == "R":           # bajar del vehículo a la parada
+        elif e["tipo"] == "bajar":                  # bajar del vehículo a la parada (antes se buscaba el nodo
+            # ("S", parada) y quedaba en 0: con G36 la bajada llega a otro nodo de la parada)
             baj[b[1]] = baj.get(b[1], 0.0) + v
             lin_parada.setdefault(b[1], set()).add(a[1].split("|")[0])
 

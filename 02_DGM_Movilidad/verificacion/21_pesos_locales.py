@@ -47,10 +47,10 @@ def correr(item):
 
 
 if __name__ == "__main__":
-    with Pool(4) as pool:
+    with Pool(7) as pool:
         filas = pool.map(correr, list(VARIANTES.items()))
     df = pd.DataFrame(filas)
-    out = mo.OUT / "21_pesos_locales.csv"
+    out = mo.OUT / ("21_pesos_locales.csv" if mo.evm.THETA_LOGIT is None else "21_pesos_locales_v11.csv")
     df.to_csv(out, index=False)
     pd.set_option("display.width", 200)
     print(df.round(3).to_string(index=False))
