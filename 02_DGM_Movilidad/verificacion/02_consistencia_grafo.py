@@ -6,10 +6,11 @@ No compara con la realidad: revisa que el grafo esté bien armado y que la asign
      largos imposibles; largo de la línea por paradas parecido al largo del recorrido.
   B. Tiempo de cada línea: la suma de sus tramos debe ser igual al largo / velocidad observada del Escenario 0
      (02_grafo_pasajeros.py reparte la velocidad con SUMO pero dice conservar el tiempo total de la línea).
+     Desde G32 el tope 0.95 × autos medidos solo puede alargar el tiempo de las líneas con tramos en esas avenidas.
   C. Velocidad de cada tramo: sin tramos absurdamente lentos o rápidos.
   D. Conservación: en cada parada y línea entra lo mismo que sale; todo lo que sale de un origen llega a su destino.
-  E. Cuadre del costo: costo generalizado de cada origen = acceso + espera + viaje (con el peso del tranvía) +
-     caminata + penalización × subidas.
+  E. Cuadre del costo: costo generalizado de cada origen = peso × acceso + peso × espera + viaje (con el peso del
+     tranvía) + peso × caminata + penalización × subidas.
   F. Demanda: viajes de la matriz = asignados + sin camino + dentro de la misma celda.
 
 Uso:  py verificacion/02_consistencia_grafo.py
@@ -32,7 +33,7 @@ OUT = AQUI / "resultados"
 def revisar():
     ev_mod = importlib.import_module("evaluador")
     gp = ev_mod.gp
-    ev = ev_mod.Evaluador(theta=None)                 # controles de la red de una capa (todo o nada)
+    ev = ev_mod.Evaluador(bus_kmh=17.8, theta=None)   # línea base (G24), red de una capa (todo o nada)
     frec = ev.frecuencias()
     n = ev.procesos * 3
     lotes = [(list(range(i, len(ev.lotes), n)), frec) for i in range(n)]
@@ -88,7 +89,13 @@ def revisar():
     b["min_observado"] = b.m / (lin.kmh.reindex(b.index) * 1000 / 60)
     b["razon"] = b.min_grafo / b.min_observado
     a = a.join(b[["min_grafo", "min_observado", "razon"]])
-    ok["B_tiempo_linea_conservado"] = bool(b.razon.between(0.98, 1.02).all())
+    # G32 (09-12-2026): el tope 0.95 × autos medidos por la UDA solo puede frenar al bus. En las líneas sin tramos con
+    # tope el tiempo debe conservarse (±2 %); en las que tienen tope, no puede quedar por debajo del observado.
+    con_tope = {k for (k, _, _) in gp.limite_uda()} if gp.LIMITE_UDA else set()
+    tope = b.index.isin(list(con_tope))
+    ok["B_tiempo_linea_conservado"] = bool(b.razon[~tope].between(0.98, 1.02).all() and (b.razon[tope] >= 0.98).all())
+    informe.append(f"B. Líneas sin tramos con tope G32: {int((~tope).sum())}, razón mín {b.razon[~tope].min():.3f}, "
+                   f"máx {b.razon[~tope].max():.3f}. Con tope: {int(tope.sum())}, razón mín {b.razon[tope].min():.3f}.")
     informe.append(f"B. Tiempo de la línea en el grafo / tiempo con la velocidad observada: mediana {b.razon.median():.3f}, "
                    f"mín {b.razon.min():.3f}, máx {b.razon.max():.3f}; recorridos fuera de ±2 %: {int((~b.razon.between(0.98, 1.02)).sum())} "
                    f"({', '.join(f'{k} ({v:.2f})' for k, v in b.razon[~b.razon.between(0.98, 1.02)].sort_values().items())}).")
@@ -118,9 +125,11 @@ def revisar():
 
     # ---------------- E. cuadre del costo
     gen = sum(qc for _, qc in po.values())
-    partes = {"acceso_salida": tot[1], "espera": tot[2],
+    # los totales de caminata y espera vienen en minutos reales; el costo generalizado los pondera (G27, 1.5 y 1.5)
+    pc, pe = ev.pesos["caminar"], ev.pesos["espera"]
+    partes = {"acceso_salida": pc * tot[1], "espera": pe * tot[2],
               "viaje_ponderado": float((flujo * costo)[tipo == ev_mod.T_VIAJAR].sum()),
-              "caminata": tot[4], "penalizacion": gp.PEN_SUBIDA * float(flujo[tipo == ev_mod.T_SUBIR].sum())}
+              "caminata": pc * tot[4], "penalizacion": gp.PEN_SUBIDA * float(flujo[tipo == ev_mod.T_SUBIR].sum())}
     suma = sum(partes.values())
     ok["E_costo_cuadra"] = abs(gen - suma) < 1e-6 * gen
     informe.append(f"E. Costo generalizado total {gen:,.1f} pasajero-min; suma de partes {suma:,.1f} "
