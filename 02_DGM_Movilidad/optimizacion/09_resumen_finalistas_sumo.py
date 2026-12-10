@@ -21,6 +21,8 @@ filas = []
 for a in ALTS:
     for suf, sem in SEMILLAS.items():
         c = Path(str(CARP).format(a, suf))
+        if not (c / "resumen_escenario.csv").exists():      # con la red S19 (09-12-2026) solo se repitieron esc0, A, E y F
+            continue
         r = pd.read_csv(c / "resumen_escenario.csv").iloc[0]
         v = pd.read_csv(c / "velocidad_lineas.csv", index_col=0)
         v = v[(v.modo == "bus") & ~v.sospechosa].groupby("linea").kmh_sim.mean()
