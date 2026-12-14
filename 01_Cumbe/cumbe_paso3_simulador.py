@@ -147,6 +147,8 @@ crit = t.en_los_3_pasos.to_numpy()
 # ------------------------------------------------------------------ sensibilidad (Monte Carlo + regresión en logaritmos)
 rng = np.random.default_rng(2026)
 muestras, tot_red, tot_crit, rho, top = [], [], [], [], []
+N_GUARDAR = 200        # combinaciones que se guardan por tramo para la robustez del optimizador (paso 4)
+guard_calz, guard_tal = [], []
 BASE_ENT = ENTREGA > 0
 top20_c = set(np.argsort(-cen["entregado_kg"])[:20])
 for _ in range(N):
@@ -154,6 +156,9 @@ for _ in range(N):
     for k, (a, b, forma) in RANGO.items():
         p[k] = float(np.exp(rng.uniform(np.log(a), np.log(b))) if forma == "log" else rng.uniform(a, b))
     e = simular(p)
+    if len(guard_calz) < N_GUARDAR:
+        d_ = simular(p, detalle=True)
+        guard_calz.append(d_["calzada_kg"] * d_["f_entrega"]); guard_tal.append(d_["talud_kg"] * d_["f_entrega"])
     muestras.append(p); tot_red.append(e.sum()); tot_crit.append(e[crit].sum())
     rho.append(spearmanr(e[BASE_ENT], cen["entregado_kg"][BASE_ENT]).statistic)   # mismos tramos: los que entregan por distancia
     top.append(len(top20_c & set(np.argsort(-e)[:20])) / 20)
@@ -168,6 +173,8 @@ for nombre, y in [("total entregado (red)", np.log(tot_red)), ("orden de los tra
     for k, c in zip(X.columns, coef[1:]):
         sens.append(dict(salida=nombre, factor=k, coef_estandarizado=c, aporte_varianza=c ** 2, fuente_rango=FUENTE[k],
                          r2_modelo_lineal=r2))
+np.savez_compressed(OUT / "muestras_sensibilidad.npz", id_tramo=t.id_tramo.to_numpy(), calzada_entregada=np.array(guard_calz),
+                    talud_entregado=np.array(guard_tal), parametros=pd.DataFrame(muestras[:N_GUARDAR]).to_records(index=False))
 sens = pd.DataFrame(sens).sort_values(["salida", "aporte_varianza"], ascending=[True, False])
 sens.to_csv(OUT / "sensibilidad.csv", index=False, encoding="utf-8-sig")
 
