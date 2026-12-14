@@ -1,11 +1,13 @@
 """Paso 4, versión de prueba: qué medida poner en cada tramo de vía para reducir más sedimento con menos costo.
 
-Usa el simulador v0 del paso 3 (cumbe_paso3/tramos_sedimento.csv y muestras_sensibilidad.npz).
+Usa el simulador del paso 3 (v1 por defecto: cumbe_paso3/tramos_sedimento.gpkg y muestras_sensibilidad.npz).
 Decisión por tramo que entrega sedimento: ninguna medida, drenaje (D), vegetar el talud (T), lastre (L, solo caminos de
 tierra) o sus combinaciones. Dos objetivos que se minimizan: sedimento entregado a las quebradas y costo.
 
 Efecto de cada medida (valor central y rango, de la lectura de textos completos, referencias/texto_completo/):
-  D  drenaje (cunetas, alcantarillas, desvíos): −50 % del sedimento entregado del tramo (−28 a −80 %;
+  D  drenaje (C9, 14-12-2026): poner drenes transversales con la separación de Keller y Sherar, tabla 7.1 (L1); el
+     efecto sale del tramo: entrega con esa separación (paso 3b) frente a la actual. Comprobación con la literatura (C5):
+     −50 % del sedimento entregado del tramo (−28 a −80 %;
      R1594 Rivera 2009, Honduras: drenaje + compactación + bombeo −50 %; R0740 barras desviadoras en pistas de
      tierra, Irán: −28 a −79 % según su separación; R0441 cruces de cauce, Virginia: −37 a −80 %, con un cruce en
      que empeoró, −20 y −36 %)
@@ -22,7 +24,7 @@ Métodos:
   3. Reglas simples para comparar: (a) drenaje + talud en los 93 críticos; (b) los tramos que más entregan primero.
   4. Robustez: las soluciones del frente central se evalúan en 200 combinaciones del simulador y de la eficacia de las medidas.
 Salida: cumbe_paso4/ (frente.csv, comparacion.csv, robustez.csv, resumen.txt, frente.png, mapa_medidas.png)
-Uso: py cumbe_paso4_optimizador.py [gen=2000]
+Uso: py cumbe_paso4_optimizador.py [gen=2000] [entrega=v0|L50|L100|L200|Linf]  (otra entrega → cumbe_paso4/entrega_X/)
 """
 import sys
 from pathlib import Path
@@ -42,24 +44,51 @@ from pymoo.operators.repair.rounding import RoundingRepair
 from pymoo.optimize import minimize
 
 BASE = Path(__file__).resolve().parent
-OUT = BASE / "cumbe_paso4"
-OUT.mkdir(exist_ok=True)
+# entrega=v1 (defecto: simulador v1, vía sin desfogues, C9), v0 (distancia en línea recta, cumbe_paso3/v0/) o
+# L50 / L100 / L200 / Linf (recorrido desde el punto de descarga, paso 3b, con el agua corriendo como máximo esos m)
+ENT = next((a.split("=")[1] for a in sys.argv[1:] if a.startswith("entrega=")), "v1")
+OUT = BASE / "cumbe_paso4" / ("" if ENT == "v1" else f"entrega_{ENT}")
+OUT.mkdir(exist_ok=True, parents=True)
+VSIM = "v0" if ENT == "v0" else "v1"
 GEN = int(next((a.split("=")[1] for a in sys.argv[1:] if a.startswith("gen=")), 2000))
 
-EF = dict(D=0.50, T=0.70, L=0.2)                       # centrales
+EF = dict(D=0.50, T=0.70, L=0.2)                       # centrales; D = 0.50 solo como comprobación (C9)
 EF_RANGO = dict(D=(0.28, 0.80), T=(0.56, 0.90), L=(0.2, 0.5))
 COSTO = dict(D=1.0, T_por_m2=1 / 150, L_por_m2=3 / 500)
 
 # ------------------------------------------------------------------ datos del simulador
-g = gpd.read_file(BASE / "cumbe_paso3" / "tramos_sedimento.gpkg")
+P3 = BASE / "cumbe_paso3" / ("v0" if ENT == "v0" else "")
+g = gpd.read_file(P3 / "tramos_sedimento.gpkg")
+if ENT not in ("v0", "v1"):
+    nueva = pd.read_csv(BASE / "cumbe_paso3b" / "tramos_descarga_talud.csv")[["id_tramo", f"f_entrega_{ENT}"]]
+    g = g.drop(columns="f_entrega").merge(nueva.rename(columns={f"f_entrega_{ENT}": "f_entrega"}), on="id_tramo")
+    g["entregado_kg"] = (g.calzada_kg + g.talud_kg) * g.f_entrega
 g = g[g.entregado_kg > 0].reset_index(drop=True)
-mu = np.load(BASE / "cumbe_paso3" / "muestras_sensibilidad.npz", allow_pickle=True)
+# C9: la medida D = drenes con la separación de Keller y Sherar, tabla 7.1 (L1). Entrega después de D: la del paso 3b
+# con esa separación (media de las dos columnas de suelo; en la robustez, una mezcla al azar entre ambas)
+tab = pd.read_csv(BASE / "cumbe_paso3b" / "tramos_descarga_talud.csv").set_index("id_tramo")
+F_TAB_POCO = tab.f_entrega_Ltabla_poco_erosionable.reindex(g.id_tramo).fillna(0).to_numpy()
+F_TAB_ERO = tab.f_entrega_Ltabla_erosionable.reindex(g.id_tramo).fillna(0).to_numpy()
+mu = np.load(P3 / "muestras_sensibilidad.npz", allow_pickle=True)
 pos = pd.Series(np.arange(len(mu["id_tramo"])), index=mu["id_tramo"])[g.id_tramo].to_numpy()
-CALZ_S, TAL_S = mu["calzada_entregada"][:, pos], mu["talud_entregado"][:, pos]
+PROD_S = mu["calzada_producida"][:, pos] + mu["talud_producido"][:, pos]
+if ENT in ("v0", "v1"):
+    CALZ_S, TAL_S = mu["calzada_entregada"][:, pos], mu["talud_entregado"][:, pos]
+else:
+    CALZ_S = mu["calzada_producida"][:, pos] * g.f_entrega.to_numpy()
+    TAL_S = mu["talud_producido"][:, pos] * g.f_entrega.to_numpy()
 calz = (g.calzada_kg * g.f_entrega).to_numpy()
 tal = (g.talud_kg * g.f_entrega).to_numpy()
 tierra = (g.superficie_modelo == "TIERRA").to_numpy()
 n = len(g)
+
+
+def factor_drenaje(f_base, f_tab):
+    """Fracción del sedimento entregado que queda tras poner drenes (nunca más que sin ellos)."""
+    return np.where(f_base > 0, np.minimum(f_tab, f_base) / np.where(f_base > 0, f_base, 1), 1.0)
+
+
+R_D = factor_drenaje(g.f_entrega.to_numpy(), 0.5 * (F_TAB_POCO + F_TAB_ERO))
 
 # opciones por tramo: bits D (1), T (2), L (4); L solo en tierra
 OPC = [o for o in range(8)]
@@ -72,17 +101,18 @@ valido = np.ones((n, 8), bool)
 valido[~tierra, 4:] = False
 
 
-def sedimento_op(calz_, tal_, ef):
-    """Sedimento entregado por tramo con cada opción (n × 8)."""
+def sedimento_op(calz_, tal_, ef, r_d):
+    """Sedimento entregado por tramo con cada opción (n × 8). r_d: fracción que queda con drenes (C9)."""
     s = np.zeros((len(calz_), 8))
     for o in OPC:
         c = calz_ * (ef["L"] if o & 4 else 1.0)
         t_ = tal_ * (1 - ef["T"] if o & 2 else 1.0)
-        s[:, o] = (c + t_) * (1 - ef["D"] if o & 1 else 1.0)
+        s[:, o] = (c + t_) * (r_d if o & 1 else 1.0)
     return s
 
 
-SED = sedimento_op(calz, tal, EF)
+SED = sedimento_op(calz, tal, EF, R_D)
+EF_D_MODELO = 1 - (SED[:, 1].sum() / SED[:, 0].sum())   # efecto medio del drenaje que sale del modelo
 SED[~valido] = np.inf
 COS = np.where(valido, costo_op, np.inf)
 
@@ -201,7 +231,11 @@ c_todo = C_ex.max()
 rob = []
 for m_ in range(CALZ_S.shape[0]):
     ef = {k: rng.uniform(*v) for k, v in EF_RANGO.items()}
-    sed_m = sedimento_op(CALZ_S[m_], TAL_S[m_], ef); sed_m[~valido] = np.inf
+    u = rng.uniform()                                      # suelo: de poco erosionable (0) a erosionable (1)
+    base_m = CALZ_S[m_] + TAL_S[m_]
+    f_tab_m = (1 - u) * F_TAB_POCO + u * F_TAB_ERO
+    r_d_m = np.clip(np.where(base_m > 0, PROD_S[m_] * f_tab_m / np.where(base_m > 0, base_m, 1), 1.0), 0, 1)
+    sed_m = sedimento_op(CALZ_S[m_], TAL_S[m_], ef, r_d_m); sed_m[~valido] = np.inf
     s0 = sed_m[:, 0].sum()
     for p in PRESUP:
         j = mejor_exacto_con_costo(p * c_todo)
@@ -254,9 +288,11 @@ for o in range(1, 8):
     fr[f"tramos_{NOMBRE[o]}"] = (X_ex == o).sum(axis=1)
 fr.to_csv(OUT / "frente.csv", index=False, encoding="utf-8-sig")
 
-lin = [f"Optimizador de prueba, Cumbe ({pd.Timestamp.today():%d-%m-%Y}); {n} tramos que entregan; "
-       f"sin medidas {S0 / 1000:.1f} t/año (valores centrales del simulador v0)",
-       f"Costo de hacerlo todo: {c_todo:.0f} unidades relativas (decisión C4: costos provisionales sin fuente)", "",
+lin = [f"Optimizador de prueba, Cumbe ({pd.Timestamp.today():%d-%m-%Y}); entrega {ENT}; {n} tramos que entregan; "
+       f"sin medidas {S0 / 1000:.1f} t/año (valores centrales del simulador {VSIM})",
+       f"Costo de hacerlo todo: {c_todo:.0f} unidades relativas (decisión C4: costos provisionales sin fuente)",
+       f"Drenaje (C9: drenes según Keller y Sherar, tabla 7.1): baja en promedio {EF_D_MODELO:.0%} el sedimento entregado "
+       f"(literatura, C5: 28–80 %); por tramo, mediana {np.median(1 - R_D):.0%}", "",
        f"Frente exacto (programación dinámica): {len(fr)} soluciones",
        f"NSGA-II ({GEN} generaciones × {POP}): {len(F_ns)} soluciones; sedimento de más frente al exacto con igual costo: "
        f"mediana {np.median(br):.1%}, máximo {br.max():.1%} del total sin medidas", "", "Con presupuestos de:"]
@@ -300,7 +336,7 @@ ax.plot(rl.costo, 100 * (1 - rl.sedimento_kg / S0), color="#888888", ls="--", la
 ax.scatter([cc.costo], [100 * cc.reduccion_regla], marker="s", color="#b0368f", s=40, zorder=4,
            label="Regla: drenaje + talud en los críticos")
 ax.set_xlabel("Costo (unidades relativas, provisionales)"); ax.set_ylabel("Sedimento evitado (% del actual)")
-ax.set_title("Cumbe: cuánto sedimento se evita según el presupuesto (prueba, simulador v0)", fontsize=10)
+ax.set_title(f"Cumbe: cuánto sedimento se evita según el presupuesto (prueba, simulador {VSIM})", fontsize=10)
 ax.legend(fontsize=8, frameon=False); ax.grid(alpha=0.25)
 fig.tight_layout(); fig.savefig(OUT / "frente.png", dpi=150); plt.close(fig)
 
@@ -319,5 +355,5 @@ ax.legend([Line2D([], [], color=COL[k], lw=3) for k in usadas], usadas, title="M
           fontsize=7, title_fontsize=8, loc="lower right")
 ax.set_axis_off()
 ax.set_title(f"Cumbe: medidas elegidas con el 25 % del presupuesto (evita {1 - S_ex[j] / S0:.0%} del sedimento)\n"
-             "Prueba con costos relativos provisionales y el simulador v0", fontsize=9)
+             f"Prueba con costos relativos provisionales y el simulador {VSIM}", fontsize=9)
 fig.tight_layout(); fig.savefig(OUT / "mapa_medidas.png", dpi=150); plt.close(fig)

@@ -1,4 +1,6 @@
-"""Paso 3, v0: simulador de sedimento por tramo de vía en Cumbe (decisión C1 de registro_decisiones_cumbe.md).
+"""Paso 3, v1: simulador de sedimento por tramo de vía en Cumbe (decisión C1 de registro_decisiones_cumbe.md).
+v1 (14-12-2026) = v0 + entrega por el recorrido desde el punto de descarga, estado actual sin desfogues (C6, C9).
+Los resultados de la v0 quedan en cumbe_paso3/v0/ (opción entrega=v0 los rehace allí).
 
 Estructura y valores de WARSEM (Dubé, Megahan y McCalmon 2004, Washington Road Surface Erosion Model, apéndice A;
 páginas del PDF en referencias/modelos_vias/Dube_2004_WARSEM_manual.pdf):
@@ -15,16 +17,20 @@ páginas del PDF en referencias/modelos_vias/Dube_2004_WARSEM_manual.pdf):
   H_talud      según la pendiente de la ladera: 0–15 % → 2.5 pies, 15–30 % → 5, 30–60 % → 10, > 60 % → 25 (tabla A-7, p. 77)
   f_cobertura  cobertura del talud, valor por defecto 70 % → 0.2014 (tabla A-8, p. 80)
   f_lluvia     0.016 · (lluvia anual en pulgadas)^1.5 (ec. 7, p. 81); Cumbe: estación M418, 1964–2011
-  f_entrega    cruza la quebrada 100 %, a ≤ 100 pies (30.5 m) 35 %, a ≤ 200 pies (61 m) 10 %, más lejos 0 (tabla A-10, p. 85)
+  f_entrega    cruza la quebrada 100 %, a ≤ 100 pies (30.5 m) 35 %, a ≤ 200 pies (61 m) 10 %, más lejos 0 (tabla A-10, p. 85),
+               medido sobre el recorrido del agua desde el punto de descarga del tramo (paso 3b; C6). Estado actual: vía
+               sin desfogues (C9); la sensibilidad llega hasta drenes según Keller y Sherar, tabla 7.1 (L1).
+               Opción entrega=v0: distancia en línea recta, como en la v0.
   f_edad       1 a largo plazo (tabla A-11, p. 86); el perfilado sube el sedimento × 3.6 (Wald 1975, citado en p. 74)
 
 Los valores de Cumbe que todavía no se han medido (tráfico, cobertura y altura del talud, calidad del lastre, ancho)
 toman un valor central provisional, y la sensibilidad los recorre en su rango. Las mediciones de campo y las trampas
 de sedimento (C2) los reemplazan.
 
-Entrada: cumbe_paso1c/tramos_v3.gpkg, datos/mdt_cumbe_5m.tif, inventario vial GPA 2026, lluvia M418
+Entrada: cumbe_paso1c/tramos_v3.gpkg, cumbe_paso3b/tramos_descarga_talud.csv, datos/mdt_cumbe_5m.tif,
+         inventario vial GPA 2026, lluvia M418
 Salida:  cumbe_paso3/  (tramos_sedimento.gpkg/.csv, sensibilidad.csv, resumen.txt, mapa_sedimento.png)
-Uso:     py cumbe_paso3_simulador.py [n=2000]
+Uso:     py cumbe_paso3_simulador.py [n=2000] [entrega=c9|v0]
 """
 import sys
 from pathlib import Path
@@ -40,9 +46,11 @@ from rasterio.mask import mask
 from scipy.stats import spearmanr
 
 BASE = Path(__file__).resolve().parent
-OUT = BASE / "cumbe_paso3"
-OUT.mkdir(exist_ok=True)
 N = int(next((a.split("=")[1] for a in sys.argv[1:] if a.startswith("n=")), 2000))
+ENTREGA_MODO = next((a.split("=")[1] for a in sys.argv[1:] if a.startswith("entrega=")), "c9")   # c9 (defecto) o v0
+VERSION = "v0" if ENTREGA_MODO == "v0" else "v1"
+OUT = BASE / "cumbe_paso3" / ("v0" if VERSION == "v0" else "")
+OUT.mkdir(exist_ok=True, parents=True)
 T_ACRE_A_KG_M2 = 907.185 / 4046.86          # 1 t corta/acre = 0.2242 kg/m²
 PIE = 0.3048
 
@@ -102,24 +110,40 @@ CLASE_TRAF = {"track": "ocasional", "path": "ocasional", "service": "ocasional",
               "trunk": "moderado"}
 t["trafico"] = t.highway.map(CLASE_TRAF).fillna("liviano")
 
-ENTREGA = np.where(t.cruce_cauce_5m, 1.0, np.where(t.dist_cauce_5m <= 100 * PIE, 0.35,
-                                                   np.where(t.dist_cauce_5m <= 200 * PIE, 0.10, 0.0)))
+# entrega v0: distancia en línea recta a la quebrada (tabla A-10); se guarda para comparar
+ENTREGA_V0 = np.where(t.cruce_cauce_5m, 1.0, np.where(t.dist_cauce_5m <= 100 * PIE, 0.35,
+                                                      np.where(t.dist_cauce_5m <= 200 * PIE, 0.10, 0.0)))
+t["f_entrega_v0"] = ENTREGA_V0
+# entrega C6/C9 (por defecto): recorrido del agua desde el punto de descarga (paso 3b). Estado actual = vía sin desfogues
+# (ENT_SIN); cota inferior = vía con drenes según Keller y Sherar, tabla 7.1 (ENT_TAB, media de las dos columnas de suelo)
+if ENTREGA_MODO == "v0":
+    ENT_SIN = ENT_TAB = ENTREGA_V0
+else:
+    e3b = pd.read_csv(BASE / "cumbe_paso3b" / "tramos_descarga_talud.csv").set_index("id_tramo")
+    ENT_SIN = e3b.f_entrega_Linf.reindex(t.id_tramo).fillna(0).to_numpy()
+    ENT_TAB = (0.5 * (e3b.f_entrega_Ltabla_poco_erosionable + e3b.f_entrega_Ltabla_erosionable)
+               ).reindex(t.id_tramo).fillna(0).to_numpy()
+t["f_entrega_tabla"] = ENT_TAB
+ENTREGA = ENT_SIN
 GULLY = (ENTREGA == 0) & (t.dist_drenaje_05m <= 10)    # cárcava o zanja junto a la vía (paso 1b)
 
 
 # ------------------------------------------------------------------ modelo
 CENTRAL = dict(geo=2.0, lluvia_mm=P_MM, grava=0.2, tierra=1.0, traf_liviano=2.0, traf_moderado=10.0, n=2.0,
-               tope_pend=2.5, cobertura=0.2014, escala_talud=1.0, edad=1.0, carcavas=0.0, ancho_escala=1.0)
+               tope_pend=2.5, cobertura=0.2014, escala_talud=1.0, edad=1.0, carcavas=0.0, ancho_escala=1.0,
+               drenaje_actual=0.0)
 RANGO = dict(  # (mín, máx) y forma: «log» = uniforme en logaritmo
     geo=(1, 5, "log"), lluvia_mm=(P_Q1, P_Q3, "lin"), grava=(0.2, 0.5, "lin"), tierra=(1, 2, "lin"),
     traf_liviano=(1, 10, "log"), traf_moderado=(2, 50, "log"), n=(1, 2, "lin"), tope_pend=(2.5, 30, "log"), cobertura=(0.1023, 0.885, "log"),
-    escala_talud=(0.5, 2, "log"), edad=(1, 3.6, "log"), carcavas=(0, 0.10, "lin"), ancho_escala=(0.8, 1.2, "lin"))
+    escala_talud=(0.5, 2, "log"), edad=(1, 3.6, "log"), carcavas=(0, 0.10, "lin"), ancho_escala=(0.8, 1.2, "lin"),
+    drenaje_actual=(0, 1, "lin"))
 FUENTE = dict(geo="tabla A-1", lluvia_mm="M418, cuartiles 1964–2011", grava="tabla A-3: grava a grava gastada",
               tierra="tabla A-3: tierra a tierra con surcos", traf_liviano="tabla A-5: ocasional a moderado",
               traf_moderado="tabla A-5: liviano a moderado-pesado", n="ec. 4 y respaldo (1 a 2)", tope_pend="tabla A-6 (2.5) a sin tope práctico (30)",
               cobertura="tabla A-8: 90–100 % a 0–10 %", escala_talud="tabla A-7 × 0.5 a × 2 (sin medir)",
               edad="tabla A-11 y Wald 1975 (perfilado × 3.6)", carcavas="supuesto: entrega por cárcava 0–10 %",
-              ancho_escala="± 20 % del ancho")
+              ancho_escala="± 20 % del ancho",
+              drenaje_actual="C9: 0 = vía sin desfogues (inventario) a 1 = drenes según Keller y Sherar, tabla 7.1")
 
 
 def simular(p, detalle=False):
@@ -129,7 +153,7 @@ def simular(p, detalle=False):
     S = t.pendiente_neta_05m.clip(lower=0.5).to_numpy()
     fp = np.minimum((S / 7.5) ** p["n"], p["tope_pend"])   # WARSEM opera con tope 2.5 (tabla A-6)
     fl = f_lluvia(p["lluvia_mm"])
-    ent = ENTREGA + GULLY * p["carcavas"]
+    ent = (1 - p["drenaje_actual"]) * ENT_SIN + p["drenaje_actual"] * ENT_TAB + GULLY * p["carcavas"]
     L = t.largo_m.to_numpy()
     calzada = B0 * fs * ft * L * t.W_m.to_numpy() * p["ancho_escala"] * fp * fl * p["edad"]
     talud = B0 * p["cobertura"] * L * t.H_talud_m.to_numpy() * p["escala_talud"] * fl * p["edad"]
@@ -148,7 +172,7 @@ crit = t.en_los_3_pasos.to_numpy()
 rng = np.random.default_rng(2026)
 muestras, tot_red, tot_crit, rho, top = [], [], [], [], []
 N_GUARDAR = 200        # combinaciones que se guardan por tramo para la robustez del optimizador (paso 4)
-guard_calz, guard_tal = [], []
+guard_calz, guard_tal, guard_pc, guard_pt = [], [], [], []
 BASE_ENT = ENTREGA > 0
 top20_c = set(np.argsort(-cen["entregado_kg"])[:20])
 for _ in range(N):
@@ -159,8 +183,9 @@ for _ in range(N):
     if len(guard_calz) < N_GUARDAR:
         d_ = simular(p, detalle=True)
         guard_calz.append(d_["calzada_kg"] * d_["f_entrega"]); guard_tal.append(d_["talud_kg"] * d_["f_entrega"])
+        guard_pc.append(d_["calzada_kg"]); guard_pt.append(d_["talud_kg"])      # producido, para otras reglas de entrega
     muestras.append(p); tot_red.append(e.sum()); tot_crit.append(e[crit].sum())
-    rho.append(spearmanr(e[BASE_ENT], cen["entregado_kg"][BASE_ENT]).statistic)   # mismos tramos: los que entregan por distancia
+    rho.append(spearmanr(e[BASE_ENT], cen["entregado_kg"][BASE_ENT]).statistic)   # mismos tramos: los que entregan con la entrega central
     top.append(len(top20_c & set(np.argsort(-e)[:20])) / 20)
 M = pd.DataFrame(muestras)
 X = np.log(M.where(M > 0, 1e-3))
@@ -174,13 +199,15 @@ for nombre, y in [("total entregado (red)", np.log(tot_red)), ("orden de los tra
         sens.append(dict(salida=nombre, factor=k, coef_estandarizado=c, aporte_varianza=c ** 2, fuente_rango=FUENTE[k],
                          r2_modelo_lineal=r2))
 np.savez_compressed(OUT / "muestras_sensibilidad.npz", id_tramo=t.id_tramo.to_numpy(), calzada_entregada=np.array(guard_calz),
-                    talud_entregado=np.array(guard_tal), parametros=pd.DataFrame(muestras[:N_GUARDAR]).to_records(index=False))
+                    talud_entregado=np.array(guard_tal), calzada_producida=np.array(guard_pc),
+                    talud_producido=np.array(guard_pt), parametros=pd.DataFrame(muestras[:N_GUARDAR]).to_records(index=False))
 sens = pd.DataFrame(sens).sort_values(["salida", "aporte_varianza"], ascending=[True, False])
 sens.to_csv(OUT / "sensibilidad.csv", index=False, encoding="utf-8-sig")
 
 # ------------------------------------------------------------------ salidas
 cols = ["id_tramo", "name", "highway", "superficie_modelo", "trafico", "largo_m", "W_m", "pendiente_neta_05m",
-        "pend_ladera_pct", "H_talud_m", "dist_cauce_5m", "cruce_cauce_5m", "f_entrega", "calzada_kg", "talud_kg",
+        "pend_ladera_pct", "H_talud_m", "dist_cauce_5m", "cruce_cauce_5m", "f_entrega", "f_entrega_v0", "f_entrega_tabla",
+        "calzada_kg", "talud_kg",
         "producido_kg", "entregado_kg", "en_los_3_pasos"]
 t[cols + ["geometry"]].to_file(OUT / "tramos_sedimento.gpkg", driver="GPKG")
 t[cols].sort_values("entregado_kg", ascending=False).to_csv(OUT / "tramos_sedimento.csv", index=False, encoding="utf-8-sig")
@@ -188,7 +215,7 @@ t[cols].sort_values("entregado_kg", ascending=False).to_csv(OUT / "tramos_sedime
 q = lambda v: np.percentile(v, [5, 50, 95])
 ent = t.entregado_kg
 n_ent = (ent > 0).sum()
-lin = [f"Simulador de sedimento de vías, Cumbe, v0 ({pd.Timestamp.today():%d-%m-%Y}); {len(t)} tramos en la parroquia, "
+lin = [f"Simulador de sedimento de vías, Cumbe, {VERSION} ({pd.Timestamp.today():%d-%m-%Y}); {len(t)} tramos en la parroquia, "
        f"{t.largo_m.sum() / 1000:.1f} km",
        f"Lluvia M418: media {P_MM:.0f} mm/año ({len(anual)} años completos; cuartiles {P_Q1:.0f}–{P_Q3:.0f}); "
        f"f_lluvia = {f_lluvia(P_MM):.2f}",
@@ -231,6 +258,6 @@ ax.legend([Line2D([], [], color=colores[i], lw=3) for i in range(5)],
 t[crit].plot(ax=ax, color="none", edgecolor="black", lw=0.4)
 gpd.read_file(BASE / "cumbe_paso1c" / "cauces_5m.gpkg").to_crs(32717).clip(t.total_bounds).plot(ax=ax, color="#3fa9f5", lw=0.5)
 ax.set_axis_off()
-ax.set_title("Cumbe: sedimento que llega a las quebradas por tramo de vía (v0, valores centrales de WARSEM)\n"
+ax.set_title(f"Cumbe: sedimento que llega a las quebradas por tramo de vía ({VERSION}, valores centrales de WARSEM)\n"
              "Gris: tramos que no entregan. Solo sirve para ordenar tramos; el total se calibra con trampas.", fontsize=9)
 fig.tight_layout(); fig.savefig(OUT / "mapa_sedimento.png", dpi=150); plt.close(fig)
