@@ -48,7 +48,7 @@ from scipy.stats import spearmanr
 BASE = Path(__file__).resolve().parent
 N = int(next((a.split("=")[1] for a in sys.argv[1:] if a.startswith("n=")), 2000))
 ENTREGA_MODO = next((a.split("=")[1] for a in sys.argv[1:] if a.startswith("entrega=")), "c9")   # c9 (defecto) o v0
-VERSION = "v0" if ENTREGA_MODO == "v0" else "v1"
+VERSION = "v0" if ENTREGA_MODO == "v0" else "v1.1"
 OUT = BASE / "cumbe_paso3" / ("v0" if VERSION == "v0" else "")
 OUT.mkdir(exist_ok=True, parents=True)
 T_ACRE_A_KG_M2 = 907.185 / 4046.86          # 1 t corta/acre = 0.2242 kg/m²
@@ -97,8 +97,12 @@ t["H_talud_m"] = PIE * pd.cut(t.pend_ladera_pct.fillna(0), [-1, 15, 30, 60, 1e9]
 
 # superficie: inventario GPA si lo tiene; si no, la clasificación de los pasos 1b y 1c
 # (si OSM o la foto dicen pavimentada, manda eso: el inventario a 15 m puede tomar un camino vecino)
-pav = t.superficie_v2.str.startswith("pavimentada")
-sup = np.where(pav, "PAVIMENTO", np.where(t.tipo_super.notna(), t.tipo_super.astype(str), "LASTRE"))
+# D4 (15-12-2026): «pavimentada u otra (OSM)» sin etiqueta de superficie en OSM salía solo del tipo de vía; en esos
+# tramos manda el inventario y, sin inventario, la ortofoto (prob_lastre ≥ 0.5 → lastre). Ver cumbe_validacion_fuentes.py (A2)
+sin_tag = t.superficie_v2.eq("pavimentada u otra (OSM)") & t.surface.isna()
+pav = t.superficie_v2.str.startswith("pavimentada") & ~sin_tag
+pav_sin_tag = sin_tag & t.tipo_super.isna() & (t.prob_lastre < 0.5)
+sup = np.where(pav | pav_sin_tag, "PAVIMENTO", np.where(t.tipo_super.notna(), t.tipo_super.astype(str), "LASTRE"))
 t["superficie_modelo"] = pd.Series(sup, index=t.index).replace({"PAVIMENTO FLEXIBLE": "PAVIMENTO",
                                                                 "PAVIMENTO RIGIDO": "PAVIMENTO", "EMPEDRADO": "LASTRE"})
 # ancho de calzada + cuneta: inventario + 1 m de cuneta; sin dato, 5 m (tabla A-5: 15–18 pies en vías de poco uso)

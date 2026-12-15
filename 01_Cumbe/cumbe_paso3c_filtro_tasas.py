@@ -1,6 +1,6 @@
 """Cumbe, paso 3c: filtro de las muestras del simulador con tasas medidas (decisión C10).
 
-Objetivo: acotar el total de sedimento del simulador v1 con tasas medidas en vías de lastre,
+Objetivo: acotar el total de sedimento del simulador v1.1 con tasas medidas en vías de lastre,
 sin calibrar ningún parámetro a un valor objetivo.
 
 Regla C10 (aprobada por Pedro el 15-12-2026, fijada ANTES de aplicarla):
@@ -13,7 +13,7 @@ Regla C10 (aprobada por Pedro el 15-12-2026, fijada ANTES de aplicarla):
     que el filtro deja pocas muestras para concluir.
 Limitación declarada: solo 2 estudios, de clima templado, ninguno andino.
 
-Entrada: cumbe_paso3/muestras_sensibilidad.npz y cumbe_paso3/tramos_sedimento.csv (simulador v1).
+Entrada: cumbe_paso3/muestras_sensibilidad.npz y cumbe_paso3/tramos_sedimento.csv (simulador v1.1).
 Salida: cumbe_paso3/filtro_c10/ (resumen.txt, muestras_c10.csv, parametros_c10.png).
 Uso: py cumbe_paso3c_filtro_tasas.py
 """
@@ -44,7 +44,7 @@ med = np.median(tasa, axis=1)
 ent = (mu["calzada_entregada"] + mu["talud_entregado"]).sum(1) / 1000   # t/año
 ok = (med >= LIM[0]) & (med <= LIM[1])
 
-# valor central del simulador v1 (mismas definiciones)
+# valor central del simulador v1.1 (mismas definiciones)
 tasa_c = (t.calzada_kg / (t.largo_m * t.W_m))[lastre]
 med_c = float(np.median(tasa_c))
 tot_c = float(t.entregado_kg.sum() / 1000)
@@ -53,7 +53,7 @@ def pct(x):
     return "p5 {:.1f} / p50 {:.1f} / p95 {:.1f}".format(*np.percentile(x, [5, 50, 95]))
 
 lin = [
-    "Filtro C10 sobre las muestras del simulador v1",
+    "Filtro C10 sobre las muestras del simulador v1.1",
     f"Tramos de lastre: {lastre.sum()} de {len(t)}; muestras: {len(med)}",
     f"Regla: mediana de la tasa en la calzada de lastre entre {LIM[0]} y {LIM[1]} kg/m²/año",
     "",
@@ -66,7 +66,7 @@ lin = [
     f"Total entregado con C10   (t/año): {pct(ent[ok])}" if ok.sum() else "Ninguna muestra pasa",
     f"  mínimo y máximo con C10: {ent[ok].min():.1f} – {ent[ok].max():.1f}" if ok.sum() else "",
     "",
-    f"Valor central del simulador v1: tasa mediana {med_c:.2f} kg/m²/año, total {tot_c:.1f} t/año, "
+    f"Valor central del simulador v1.1: tasa mediana {med_c:.2f} kg/m²/año, total {tot_c:.1f} t/año, "
     + ("DENTRO" if LIM[0] <= med_c <= LIM[1] else "FUERA") + " de la regla C10",
     "",
     "Parámetros: mediana en todas las muestras -> en las aceptadas (rango en el muestreo)",
@@ -89,10 +89,10 @@ fig, ax = plt.subplots(figsize=(7, 4.5))
 ax.axvspan(*LIM, color="#cfe3f3", label="Tasas medidas (C10)")
 ax.scatter(med[~ok], ent[~ok], s=14, color="#9a9a9a", label="Rechazadas")
 ax.scatter(med[ok], ent[ok], s=16, color="#1f5f99", label="Aceptadas")
-ax.scatter([med_c], [tot_c], marker="*", s=140, color="#c0392b", label="Valor central v1")
+ax.scatter([med_c], [tot_c], marker="*", s=140, color="#c0392b", label="Valor central v1.1")
 ax.set_xscale("log"); ax.set_yscale("log")
 ax.set_xlabel("Tasa mediana en la calzada de lastre (kg/m²/año)")
 ax.set_ylabel("Sedimento entregado a las quebradas (t/año)")
-ax.set_title("Muestras del simulador v1 frente a tasas medidas")
+ax.set_title("Muestras del simulador v1.1 frente a tasas medidas")
 ax.legend(frameon=False, fontsize=8)
 fig.tight_layout(); fig.savefig(OUT / "tasa_vs_total_c10.png", dpi=150)

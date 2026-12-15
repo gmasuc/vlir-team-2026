@@ -50,7 +50,7 @@ BASE = Path(__file__).resolve().parent
 ENT = next((a.split("=")[1] for a in sys.argv[1:] if a.startswith("entrega=")), "v1")
 OUT = BASE / "cumbe_paso4" / ("" if ENT == "v1" else f"entrega_{ENT}")
 OUT.mkdir(exist_ok=True, parents=True)
-VSIM = "v0" if ENT == "v0" else "v1"
+VSIM = "v0" if ENT == "v0" else "v1.1"
 GEN = int(next((a.split("=")[1] for a in sys.argv[1:] if a.startswith("gen=")), 2000))
 
 EF = dict(D=0.50, T=0.70, L=0.2)                       # centrales; D = 0.50 solo como comprobación (C9)
@@ -297,6 +297,11 @@ fr = pd.DataFrame({"costo": C_ex, "sedimento_kg": S_ex, "reduccion": 1 - S_ex / 
 for o in range(1, 8):
     fr[f"tramos_{NOMBRE[o]}"] = (X_ex == o).sum(axis=1)
 fr.to_csv(OUT / "frente.csv", index=False, encoding="utf-8-sig")
+# medida elegida en cada tramo según el presupuesto (2 % a 100 % del costo total), para el informe interactivo
+sol = {"id_tramo": g.id_tramo.to_numpy()}
+for k in range(2, 101, 2):
+    sol[f"p{k:03d}"] = X_ex[mejor_exacto_con_costo(k / 100 * c_todo)]
+pd.DataFrame(sol).to_csv(OUT / "soluciones_por_presupuesto.csv", index=False, encoding="utf-8-sig")
 
 lin = [f"Optimizador de prueba, Cumbe ({pd.Timestamp.today():%d-%m-%Y}); entrega {ENT}; {n} tramos que entregan; "
        f"sin medidas {S0 / 1000:.1f} t/año (valores centrales del simulador {VSIM})",
