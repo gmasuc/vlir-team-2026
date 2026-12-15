@@ -22,7 +22,8 @@ Métodos:
   1. Frente exacto con programación dinámica (el problema se separa por tramo: mochila de elección múltiple).
   2. NSGA-II (pymoo, como en el caso Cuenca), para comprobar que el método común llega al frente exacto.
   3. Reglas simples para comparar: (a) drenaje + talud en los 93 críticos; (b) los tramos que más entregan primero.
-  4. Robustez: las soluciones del frente central se evalúan en 200 combinaciones del simulador y de la eficacia de las medidas.
+  4. Robustez: las soluciones del frente central se evalúan en 200 combinaciones del simulador y de la eficacia de las medidas;
+     también por separado en las aceptadas por el filtro C10 (cumbe_paso3/filtro_c10/, paso 3c).
 Salida: cumbe_paso4/ (frente.csv, comparacion.csv, robustez.csv, resumen.txt, frente.png, mapa_medidas.png)
 Uso: py cumbe_paso4_optimizador.py [gen=2000] [entrega=v0|L50|L100|L200|Linf]  (otra entrega → cumbe_paso4/entrega_X/)
 """
@@ -229,6 +230,12 @@ rng = np.random.default_rng(7)
 PRESUP = [0.1, 0.25, 0.5]                                  # fracción del costo de hacerlo todo
 c_todo = C_ex.max()
 rob = []
+C_CRIT = evaluar(x_crit[None])[1][0]
+J_CRIT = mejor_exacto_con_costo(C_CRIT)                    # óptimo central con el costo de la regla de los críticos
+# C10 (paso 3c): muestras del simulador aceptadas por las tasas medidas de lastre (solo para el simulador v1)
+f_c10 = BASE / "cumbe_paso3" / "filtro_c10" / "muestras_c10.csv"
+ACEPTA = (pd.read_csv(f_c10).acepta_c10.to_numpy() if (ENT == "v1" and f_c10.exists())
+          else np.ones(CALZ_S.shape[0], bool))
 for m_ in range(CALZ_S.shape[0]):
     ef = {k: rng.uniform(*v) for k, v in EF_RANGO.items()}
     u = rng.uniform()                                      # suelo: de poco erosionable (0) a erosionable (1)
@@ -237,6 +244,8 @@ for m_ in range(CALZ_S.shape[0]):
     r_d_m = np.clip(np.where(base_m > 0, PROD_S[m_] * f_tab_m / np.where(base_m > 0, base_m, 1), 1.0), 0, 1)
     sed_m = sedimento_op(CALZ_S[m_], TAL_S[m_], ef, r_d_m); sed_m[~valido] = np.inf
     s0 = sed_m[:, 0].sum()
+    red_crit_opt = 1 - evaluar(X_ex[J_CRIT][None], sed_m)[0][0] / s0
+    red_crit = 1 - evaluar(x_crit[None], sed_m)[0][0] / s0
     for p in PRESUP:
         j = mejor_exacto_con_costo(p * c_todo)
         s_cen = evaluar(X_ex[j][None], sed_m)[0][0]        # solución elegida con los valores centrales
@@ -246,7 +255,8 @@ for m_ in range(CALZ_S.shape[0]):
         s_reg = evaluar(x[None], sed_m)[0][0]
         # óptimo con esta misma combinación (mochila resuelta de nuevo, rápida con greedy de eficiencia)
         rob.append(dict(muestra=m_, presupuesto=p, reduccion_solucion_central=1 - s_cen / s0,
-                        reduccion_regla=1 - s_reg / s0))
+                        reduccion_regla=1 - s_reg / s0, acepta_c10=bool(ACEPTA[m_]),
+                        criticos_reduccion_optimo=red_crit_opt, criticos_reduccion_regla=red_crit))
 rob = pd.DataFrame(rob)
 rob.to_csv(OUT / "robustez.csv", index=False, encoding="utf-8-sig")
 
@@ -318,6 +328,21 @@ for p in PRESUP:
                f"{r.reduccion_solucion_central.quantile(.05):.0%} / {r.reduccion_solucion_central.median():.0%} / "
                f"{r.reduccion_solucion_central.quantile(.95):.0%} (p5 / p50 / p95); supera a la regla "
                f"«los que más entregan» en el {(r.reduccion_solucion_central > r.reduccion_regla).mean():.0%} de los casos")
+r0 = rob[rob.presupuesto == PRESUP[0]]
+lin.append(f"  Frente a la regla de los críticos (al costo de la regla): el óptimo central reduce × "
+           f"{(r0.criticos_reduccion_optimo / r0.criticos_reduccion_regla).median():.1f} (mediana) y la supera en el "
+           f"{(r0.criticos_reduccion_optimo > r0.criticos_reduccion_regla).mean():.0%} de los casos")
+if ENT == "v1" and not ACEPTA.all():
+    lin += ["", f"Robustez solo con las {ACEPTA.sum()} combinaciones aceptadas por C10 (tasas medidas de lastre; "
+            "criterio fijado antes: la conclusión se sostiene si el óptimo gana en ≥ 90 % de ellas):"]
+    for p in PRESUP:
+        r = rob[(rob.presupuesto == p) & rob.acepta_c10]
+        lin.append(f"  Presupuesto {p:.0%}: reduce {r.reduccion_solucion_central.quantile(.05):.0%} / "
+                   f"{r.reduccion_solucion_central.median():.0%} / {r.reduccion_solucion_central.quantile(.95):.0%}; "
+                   f"supera a «los que más entregan» en el {(r.reduccion_solucion_central > r.reduccion_regla).mean():.0%}")
+    r = rob[(rob.presupuesto == PRESUP[0]) & rob.acepta_c10]
+    lin.append(f"  Frente a la regla de los críticos: × {(r.criticos_reduccion_optimo / r.criticos_reduccion_regla).median():.1f}"
+               f" (mediana), la supera en el {(r.criticos_reduccion_optimo > r.criticos_reduccion_regla).mean():.0%}")
 lin += ["", "Sensibilidad a los costos (cada costo ×3 o ÷3; reducción con 10 / 25 / 50 % del costo total de esa variante;"
         " cuántas veces más reduce el óptimo que cada regla al mismo costo):"]
 for r in sens_c.itertuples():
